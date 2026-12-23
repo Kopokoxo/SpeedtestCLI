@@ -74,11 +74,14 @@ Output APK berada di `app/build/outputs/apk/debug/app-debug.apk`.
 
 ### Mengaktifkan Rilis Otomatis di GitHub Actions
 Agar push awal dari AI Studio tidak terblokir izin `workflow`, template workflow disimpan di **`docs/release.yml`**. Setelah repositori berhasil di-push ke GitHub:
-1. Buka tab **Actions** di repositori GitHub Anda → klik **set up a workflow yourself**.
-2. Beri nama file `.github/workflows/release.yml`, lalu salin seluruh isi dari **`docs/release.yml`** dan commit ke branch `main`.
-3. GitHub Actions akan otomatis membangun **`NetCLI-Speed-v1.0.apk`** dan menerbitkannya di bagian **Releases** halaman utama repositori.
+1. Buka **Settings → Actions → General → Workflow permissions**, pilih **Read and write permissions**, lalu klik **Save**.
+2. Buka tab **Actions** di repositori GitHub Anda → klik **set up a workflow yourself**.
+3. Beri nama file `.github/workflows/release.yml`, lalu salin seluruh isi dari **`docs/release.yml`** (sudah menggunakan **JDK 21**, **Gradle 9.3.1**, dan instalasi **Android SDK API 37.0**) lalu commit ke branch `main`.
+4. GitHub Actions akan otomatis membangun **`NetCLI-Speed-v1.0.apk`** dan menerbitkannya di bagian **Releases** halaman utama repositori.
 - Tanpa secret tambahan: otomatis membangun APK R8-shrunk (~161 KB) menggunakan keystore debug.
 - Dengan secret opsional (`KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`): otomatis membangun APK **release** yang ditandatangani dengan upload keystore Anda sendiri.
+
+*(Alternatif cepat: Anda juga bisa membuat rilis manual dari menu **Releases → Create a new release**, isi tag `v1.0`, lalu unggah file `app-debug.apk` hasil build lokal.)*
 
 ---
 
