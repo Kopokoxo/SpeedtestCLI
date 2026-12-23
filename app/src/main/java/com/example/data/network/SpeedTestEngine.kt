@@ -6,6 +6,9 @@ import com.example.data.model.MatchedServer
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.util.Collections
 import java.util.Locale
@@ -41,12 +44,17 @@ class SpeedTestEngine {
 
   private val uploadBlock: ByteArray = ByteArray(64 * 1024).also { Random(42).nextBytes(it) }
   private val activeConnections = CopyOnWriteArrayList<HttpURLConnection>()
+  private val activeSockets = CopyOnWriteArrayList<Socket>()
 
   fun abortActiveConnections() {
     for (conn in activeConnections) {
       runCatching { conn.disconnect() }
     }
     activeConnections.clear()
+    for (sock in activeSockets) {
+      runCatching { sock.close() }
+    }
+    activeSockets.clear()
   }
 
   fun fetchClientMeta(): ClientMeta {
@@ -132,7 +140,7 @@ class SpeedTestEngine {
         )
         .take(5)
 
-    // Probe RTT quickly in parallel to pick the most responsive reachable candidate
+    // Probe TCP RTT quickly in parallel (pre-resolved DNS, 1 true network RTT without TLS/HTTP overhead)
     val pool = Executors.newFixedThreadPool(ordered.size.coerceAtMost(4))
     val results = Collections.synchronizedList(mutableListOf<MatchedServer>())
     val latch = CountDownLatch(ordered.size)
@@ -140,9 +148,15 @@ class SpeedTestEngine {
     for (srv in ordered) {
       pool.execute {
         try {
-          val h = cleanHost(srv.host)
-          val rtt = measureSingleRttMs("https://$h/", 2500) ?: measureSingleRttMs("http://$h/", 2200)
-          results.add(srv.copy(pingMs = rtt))
+          val target = resolveReachableEndpoint(srv, 1800)
+          val bestRtt =
+            if (target != null && !target.usedFallbackEdge) {
+              // Warmup ARP/route with first connect, then record second connect as true RTT
+              measureTcpRttMs(target.address, target.port, 1600) ?: target.firstRttMs
+            } else {
+              null
+            }
+          results.add(srv.copy(pingMs = bestRtt))
         } finally {
           latch.countDown()
         }
@@ -158,7 +172,7 @@ class SpeedTestEngine {
     val bestReachable = results.filter { it.pingMs != null }.minByOrNull { it.pingMs!! }
     if (bestReachable != null) return bestReachable
 
-    // Even if direct HTTP HEAD/GET is blocked by firewall, still surface the best ISP metadata match
+    // Even if direct TCP probe is blocked by firewall, still surface the best ISP metadata match
     return ordered.firstOrNull() ?: edgeFallback
   }
 
@@ -167,30 +181,33 @@ class SpeedTestEngine {
     cancelled: AtomicBoolean,
     onProgress: (progress: Float, latestMs: Double?) -> Unit,
   ): PingStats {
-    val totalProbes = 8
+    val totalProbes = 10
     val samples = mutableListOf<Double>()
     var failures = 0
-    var usedFallback = false
 
-    var activeUrl =
-      if (server.isOoklaNode) "https://${cleanHost(server.host)}/"
-      else "$CF_DOWN?bytes=0"
+    // Pre-resolve DNS once and find a reachable port before timing RTT (avoids DNS/TLS/redirect bloat)
+    val target = resolveReachableEndpoint(server, 2200)
+    val usedFallback = target?.usedFallbackEdge ?: true
 
-    // Warmup DNS + TLS handshake
-    val warmup = measureSingleRttMs(probeUrl(activeUrl), 4000)
-    if (warmup == null && server.isOoklaNode && !cancelled.get()) {
-      activeUrl = "$CF_DOWN?bytes=0"
-      usedFallback = true
-      measureSingleRttMs(probeUrl(activeUrl), 4000)
-    }
-
-    for (i in 1..totalProbes) {
-      if (cancelled.get()) break
-      val rtt = measureSingleRttMs(probeUrl(activeUrl), 3800)
-      if (rtt != null) samples.add(rtt) else failures++
-      onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
-      if (i < totalProbes && !cancelled.get()) {
-        runCatching { Thread.sleep(80L) }
+    if (target == null) {
+      // Fallback to HTTPS keep-alive probe only if raw TCP sockets are completely blocked
+      val url = "$CF_DOWN?bytes=0"
+      measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
+      for (i in 1..totalProbes) {
+        if (cancelled.get()) break
+        val rtt = measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
+        if (rtt != null) samples.add(rtt) else failures++
+        onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+        if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(60L) }
+      }
+    } else {
+      // Extra warmup probe already ran in resolveReachableEndpoint; now measure pure TCP SYN/SYN-ACK RTT
+      for (i in 1..totalProbes) {
+        if (cancelled.get()) break
+        val rtt = measureTcpRttMs(target.address, target.port, 2500)
+        if (rtt != null) samples.add(rtt) else failures++
+        onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+        if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(60L) }
       }
     }
 
@@ -198,9 +215,12 @@ class SpeedTestEngine {
       return PingStats(0.0, 0.0, 0.0, 0.0, 100.0, usedFallback)
     }
 
-    val avg = samples.average()
-    val low = samples.minOrNull() ?: avg
-    val high = samples.maxOrNull() ?: avg
+    val sorted = samples.sorted()
+    val low = sorted.first()
+    val high = sorted.last()
+    // Trim the single worst outlier when we have enough samples (closer to Ookla CLI idle latency)
+    val trimmed = if (sorted.size >= 5) sorted.dropLast(1) else sorted
+    val avg = trimmed.average()
     val jitter =
       if (samples.size >= 2) {
         var sum = 0.0
@@ -236,11 +256,14 @@ class SpeedTestEngine {
     val doneLatch = CountDownLatch(mode.streams)
 
     pool.execute {
-      runCatching { Thread.sleep(650L) }
+      val edgeAddr = runCatching { InetAddress.getByName(EDGE_HOST) }.getOrNull()
+      runCatching { Thread.sleep(600L) }
       while (!stopFlag.get() && !cancelled.get()) {
-        val rtt = measureSingleRttMs("$CF_DOWN?bytes=0&p=${System.nanoTime()}", 3000)
+        val rtt =
+          if (edgeAddr != null) measureTcpRttMs(edgeAddr, 443, 2500)
+          else measureSingleRttMs("$CF_DOWN?bytes=0&p=${System.nanoTime()}", 3000)
         if (rtt != null) loadedPings.add(rtt)
-        runCatching { Thread.sleep(850L) }
+        runCatching { Thread.sleep(700L) }
       }
     }
 
@@ -353,11 +376,14 @@ class SpeedTestEngine {
     val doneLatch = CountDownLatch(streamCount)
 
     pool.execute {
-      runCatching { Thread.sleep(650L) }
+      val edgeAddr = runCatching { InetAddress.getByName(EDGE_HOST) }.getOrNull()
+      runCatching { Thread.sleep(600L) }
       while (!stopFlag.get() && !cancelled.get()) {
-        val rtt = measureSingleRttMs("$CF_DOWN?bytes=0&up=${System.nanoTime()}", 3000)
+        val rtt =
+          if (edgeAddr != null) measureTcpRttMs(edgeAddr, 443, 2500)
+          else measureSingleRttMs("$CF_DOWN?bytes=0&up=${System.nanoTime()}", 3000)
         if (rtt != null) loadedPings.add(rtt)
-        runCatching { Thread.sleep(850L) }
+        runCatching { Thread.sleep(700L) }
       }
     }
 
@@ -476,11 +502,71 @@ class SpeedTestEngine {
     return ispTokens.any { token -> norm.contains(token) }
   }
 
-  private fun probeUrl(base: String): String =
-    if (base.contains('?')) "$base&t=${System.nanoTime()}" else base
+  private data class ResolvedTarget(
+    val address: InetAddress,
+    val port: Int,
+    val usedFallbackEdge: Boolean,
+    val firstRttMs: Double,
+  )
 
-  private fun cleanHost(host: String): String =
-    host.removePrefix("https://").removePrefix("http://").trimEnd('/')
+  private fun parseHostPort(rawHost: String, defaultPort: Int): Pair<String, Int> {
+    val stripped =
+      rawHost
+        .removePrefix("https://")
+        .removePrefix("http://")
+        .substringBefore('/')
+        .trim()
+    val colonIdx = stripped.lastIndexOf(':')
+    return if (colonIdx > 0 && colonIdx < stripped.lastIndex && !stripped.contains(']')) {
+      val h = stripped.substring(0, colonIdx)
+      val p = stripped.substring(colonIdx + 1).toIntOrNull() ?: defaultPort
+      h to p
+    } else {
+      stripped to defaultPort
+    }
+  }
+
+  private fun resolveReachableEndpoint(server: MatchedServer, timeoutMs: Int): ResolvedTarget? {
+    if (server.isOoklaNode) {
+      val (host, declaredPort) = parseHostPort(server.host, 8080)
+      val addr = runCatching { InetAddress.getByName(host) }.getOrNull()
+      if (addr != null) {
+        val ports = listOf(declaredPort, 443, 80).distinct()
+        for (port in ports) {
+          val rtt = measureTcpRttMs(addr, port, timeoutMs)
+          if (rtt != null) {
+            return ResolvedTarget(addr, port, usedFallbackEdge = false, firstRttMs = rtt)
+          }
+        }
+      }
+    }
+
+    val edgeAddr = runCatching { InetAddress.getByName(EDGE_HOST) }.getOrNull() ?: return null
+    val edgeRtt = measureTcpRttMs(edgeAddr, 443, timeoutMs) ?: return null
+    return ResolvedTarget(
+      edgeAddr,
+      443,
+      usedFallbackEdge = server.isOoklaNode,
+      firstRttMs = edgeRtt,
+    )
+  }
+
+  private fun measureTcpRttMs(address: InetAddress, port: Int, timeoutMs: Int): Double? {
+    val socket = Socket()
+    activeSockets.add(socket)
+    return try {
+      socket.tcpNoDelay = true
+      val endpoint = InetSocketAddress(address, port)
+      val startNs = System.nanoTime()
+      socket.connect(endpoint, timeoutMs)
+      (System.nanoTime() - startNs) / 1_000_000.0
+    } catch (_: Exception) {
+      null
+    } finally {
+      activeSockets.remove(socket)
+      runCatching { socket.close() }
+    }
+  }
 
   private fun measureSingleRttMs(url: String, timeoutMs: Int): Double? {
     val startNs = System.nanoTime()
@@ -538,7 +624,8 @@ class SpeedTestEngine {
     const val EDGE_SPONSOR = "Cloudflare Edge"
     const val EDGE_NAME = "Otomatis Terdekat"
     const val EDGE_COUNTRY = "Global Anycast"
-    private const val CF_BASE = "https://speed.cloudflare.com"
+    private const val EDGE_HOST = "speed.cloudflare.com"
+    private const val CF_BASE = "https://$EDGE_HOST"
     private const val CF_META = "$CF_BASE/meta"
     private const val CF_DOWN = "$CF_BASE/__down"
     private const val CF_UP = "$CF_BASE/__up"
