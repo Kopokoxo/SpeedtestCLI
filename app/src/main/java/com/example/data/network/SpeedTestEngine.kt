@@ -4,12 +4,16 @@ import com.example.data.model.ClientMeta
 import com.example.data.model.ConnectionMode
 import com.example.data.model.MatchedServer
 import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.Closeable
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URL
+import java.net.URLEncoder
 import java.util.Collections
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
@@ -19,6 +23,11 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.cos
+import kotlin.math.pow
+import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 import org.json.JSONArray
 import org.json.JSONObject
@@ -30,6 +39,7 @@ data class PingStats(
   val jitterMs: Double,
   val packetLossPct: Double,
   val usedFallbackEdge: Boolean,
+  val protocol: String = "TCP",
 )
 
 data class ThroughputResult(
@@ -39,7 +49,7 @@ data class ThroughputResult(
   val loadedPingMs: Double,
 )
 
-/** Ultra-light zero-dependency speedtest engine with automatic ISP/network server matching. */
+/** Ultra-light zero-dependency speedtest engine using Ookla Speedtest.net public protocol. */
 class SpeedTestEngine {
 
   private val uploadBlock: ByteArray = ByteArray(64 * 1024).also { Random(42).nextBytes(it) }
@@ -57,7 +67,34 @@ class SpeedTestEngine {
     activeSockets.clear()
   }
 
+  /** Fetches the exact ISP name, public IP, and coordinates from Ookla's speedtest-config.php first. */
   fun fetchClientMeta(): ClientMeta {
+    try {
+      val xml = httpGetString(OOKLA_CONFIG_URL, 6000)
+      val clientTag = Regex("""<client\b[^>]*>""").find(xml)?.value
+      if (clientTag != null) {
+        val ip = extractXmlAttr(clientTag, "ip")?.let(::unescapeXml).orEmpty().ifBlank { "-" }
+        val isp =
+          extractXmlAttr(clientTag, "isp")?.let(::unescapeXml).orEmpty().ifBlank { "ISP Tidak Diketahui" }
+        val country = extractXmlAttr(clientTag, "country")?.let(::unescapeXml).orEmpty().ifBlank { "-" }
+        val lat = extractXmlAttr(clientTag, "lat")?.toDoubleOrNull()
+        val lon = extractXmlAttr(clientTag, "lon")?.toDoubleOrNull()
+        if (ip != "-" || isp != "ISP Tidak Diketahui") {
+          return ClientMeta(
+            ip = ip,
+            isp = isp,
+            city = "-",
+            country = country,
+            colo = "-",
+            lat = lat,
+            lon = lon,
+          )
+        }
+      }
+    } catch (_: Exception) {
+      // fallback to Cloudflare meta below
+    }
+
     try {
       val json = JSONObject(httpGetString(CF_META, 6000))
       val ip = json.optString("clientIp", "").ifBlank { "-" }
@@ -65,12 +102,16 @@ class SpeedTestEngine {
         json.optString("asOrganization", "").ifBlank {
           json.optString("asn", "").ifBlank { "ISP Tidak Diketahui" }
         }
+      val lat = json.optString("latitude", "").toDoubleOrNull()
+      val lon = json.optString("longitude", "").toDoubleOrNull()
       return ClientMeta(
         ip = ip,
         isp = isp,
         city = json.optString("city", "-").ifBlank { "-" },
         country = json.optString("country", "-").ifBlank { "-" },
         colo = json.optString("colo", "-").ifBlank { "-" },
+        lat = lat,
+        lon = lon,
       )
     } catch (_: Exception) {
       // fallback below
@@ -84,7 +125,7 @@ class SpeedTestEngine {
     }
   }
 
-  /** Automatically selects the best Ookla server matching the user's connected ISP and location. */
+  /** Automatically selects the best Ookla server matching the connected ISP and lowest real PING/PONG RTT. */
   fun resolveBestServerForIsp(meta: ClientMeta): MatchedServer {
     val edgeFallback =
       MatchedServer(
@@ -92,27 +133,34 @@ class SpeedTestEngine {
         sponsor = EDGE_SPONSOR,
         name = if (meta.colo != "-" && meta.colo.isNotBlank()) meta.colo else EDGE_NAME,
         country = if (meta.country != "-" && meta.country.isNotBlank()) meta.country else EDGE_COUNTRY,
-        host = "speed.cloudflare.com",
+        host = EDGE_HOST,
         isIspMatch = false,
         isOoklaNode = false,
       )
 
-    val candidates = mutableListOf<MatchedServer>()
     val ispTokens = extractIspTokens(meta.isp)
+    val byId = LinkedHashMap<String, MatchedServer>()
 
-    try {
-      val raw = httpGetString(OOKLA_SERVERS_API, 6500)
+    fun ingestJsonArray(raw: String) {
       val arr = JSONArray(raw)
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val id = obj.optString("id", "").ifBlank { continue }
+        if (byId.containsKey(id)) continue
         val host = obj.optString("host", "").ifBlank { continue }
         val sponsor = obj.optString("sponsor", "").ifBlank { "Speedtest Node" }
         val name = obj.optString("name", "").ifBlank { meta.city }
         val country = obj.optString("country", "").ifBlank { meta.country }
-        val distance = obj.optDouble("distance", -1.0).takeIf { it >= 0.0 }?.toInt()
+        val srvLat = obj.optString("lat", "").toDoubleOrNull()
+        val srvLon = obj.optString("lon", "").toDoubleOrNull()
+        val distance =
+          if (meta.lat != null && meta.lon != null && srvLat != null && srvLon != null) {
+            haversineKm(meta.lat, meta.lon, srvLat, srvLon)
+          } else {
+            obj.optDouble("distance", -1.0).takeIf { it >= 0.0 }?.toInt()
+          }
         val matched = isSponsorMatchingIsp(sponsor, ispTokens)
-        candidates.add(
+        byId[id] =
           MatchedServer(
             id = id,
             sponsor = sponsor,
@@ -123,59 +171,66 @@ class SpeedTestEngine {
             isIspMatch = matched,
             isOoklaNode = true,
           )
-        )
       }
-    } catch (_: Exception) {
-      return edgeFallback
     }
 
-    if (candidates.isEmpty()) return edgeFallback
+    // 1. Fetch nearby Ookla servers
+    runCatching { ingestJsonArray(httpGetString(OOKLA_SERVERS_API, 6500)) }
 
-    // Prioritize servers matching the connected ISP first, then closest distance
-    val ordered =
-      candidates
-        .sortedWith(
-          compareBy<MatchedServer> { !it.isIspMatch }
-            .thenBy { it.distanceKm ?: Int.MAX_VALUE }
-        )
-        .take(5)
+    // 2. Also search directly by primary ISP keyword so local ISP servers aren't missed
+    val primarySearch = pickPrimarySearchTerm(meta.isp, ispTokens)
+    if (primarySearch != null) {
+      val encoded = runCatching { URLEncoder.encode(primarySearch, "UTF-8") }.getOrNull()
+      if (encoded != null) {
+        val searchUrl =
+          "https://www.speedtest.net/api/js/servers?engine=js&search=$encoded&limit=10&https_functional=true"
+        runCatching { ingestJsonArray(httpGetString(searchUrl, 5000)) }
+      }
+    }
 
-    // Probe TCP RTT quickly in parallel (pre-resolved DNS, 1 true network RTT without TLS/HTTP overhead)
-    val pool = Executors.newFixedThreadPool(ordered.size.coerceAtMost(4))
+    if (byId.isEmpty()) return edgeFallback
+
+    val allCandidates = byId.values.toList()
+    val ispClosest =
+      allCandidates.filter { it.isIspMatch }.sortedBy { it.distanceKm ?: Int.MAX_VALUE }.take(4)
+    val overallClosest =
+      allCandidates.sortedBy { it.distanceKm ?: Int.MAX_VALUE }.take(3)
+    val toProbe = (ispClosest + overallClosest).distinctBy { it.id }.take(6)
+
+    // Probe using persistent Ookla TCP HI/PING/PONG (same protocol as Ookla CLI)
+    val pool = Executors.newFixedThreadPool(toProbe.size.coerceAtMost(4))
     val results = Collections.synchronizedList(mutableListOf<MatchedServer>())
-    val latch = CountDownLatch(ordered.size)
+    val latch = CountDownLatch(toProbe.size)
 
-    for (srv in ordered) {
+    for (srv in toProbe) {
       pool.execute {
         try {
-          val target = resolveReachableEndpoint(srv, 1800)
-          val bestRtt =
-            if (target != null && !target.usedFallbackEdge) {
-              // Warmup ARP/route with first connect, then record second connect as true RTT
-              measureTcpRttMs(target.address, target.port, 1600) ?: target.firstRttMs
-            } else {
-              null
-            }
-          results.add(srv.copy(pingMs = bestRtt))
+          val rtt = probeServerBestRttMs(srv, 1800)
+          results.add(srv.copy(pingMs = rtt))
         } finally {
           latch.countDown()
         }
       }
     }
-    runCatching { latch.await(4000L, TimeUnit.MILLISECONDS) }
+    runCatching { latch.await(4800L, TimeUnit.MILLISECONDS) }
     pool.shutdownNow()
 
-    val reachableIsp =
-      results.filter { it.isIspMatch && it.pingMs != null }.minByOrNull { it.pingMs!! }
-    if (reachableIsp != null) return reachableIsp
+    val bestOverall = results.filter { it.pingMs != null }.minByOrNull { it.pingMs!! }
+    val bestIsp = results.filter { it.isIspMatch && it.pingMs != null }.minByOrNull { it.pingMs!! }
 
-    val bestReachable = results.filter { it.pingMs != null }.minByOrNull { it.pingMs!! }
-    if (bestReachable != null) return bestReachable
+    // Prefer matching ISP node if reachable and within 15 ms of the fastest local node
+    if (bestIsp != null && (bestOverall == null || bestIsp.pingMs!! <= bestOverall.pingMs!! + 15.0)) {
+      return bestIsp
+    }
+    if (bestOverall != null) return bestOverall
 
-    // Even if direct TCP probe is blocked by firewall, still surface the best ISP metadata match
-    return ordered.firstOrNull() ?: edgeFallback
+    return toProbe.firstOrNull() ?: edgeFallback
   }
 
+  /**
+   * Measures idle ping, jitter, and packet loss using OoklaServer's persistent TCP HI -> PING/PONG
+   * session on port 8080 first, falling back to single-RTT TCP connect probes if blocked.
+   */
   fun measurePingStats(
     server: MatchedServer,
     cancelled: AtomicBoolean,
@@ -184,43 +239,76 @@ class SpeedTestEngine {
     val totalProbes = 10
     val samples = mutableListOf<Double>()
     var failures = 0
+    var usedFallback = false
+    var protocolLabel = "Ookla TCP PING/PONG"
 
-    // Pre-resolve DNS once and find a reachable port before timing RTT (avoids DNS/TLS/redirect bloat)
-    val target = resolveReachableEndpoint(server, 2200)
-    val usedFallback = target?.usedFallbackEdge ?: true
+    val (host, declaredPort) = parseHostPort(server.host, if (server.isOoklaNode) 8080 else 443)
+    val resolvedAddr = runCatching { InetAddress.getByName(host) }.getOrNull()
 
-    if (target == null) {
-      // Fallback to HTTPS keep-alive probe only if raw TCP sockets are completely blocked
-      val url = "$CF_DOWN?bytes=0"
-      measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
-      for (i in 1..totalProbes) {
-        if (cancelled.get()) break
-        val rtt = measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
-        if (rtt != null) samples.add(rtt) else failures++
-        onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
-        if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(60L) }
+    // Tier 1: Persistent OoklaServer TCP HI / PING / PONG (exact same protocol as Ookla CLI)
+    var session =
+      if (server.isOoklaNode && resolvedAddr != null) {
+        openOoklaPingSession(resolvedAddr, declaredPort, 2200)
+      } else {
+        null
+      }
+
+    if (session != null) {
+      protocolLabel = "Ookla TCP PONG ($declaredPort)"
+      session.use { s ->
+        // 2 warmup probes discarded to eliminate Wi-Fi power-save wake-up latency
+        repeat(2) {
+          if (!cancelled.get()) s.pingOnce()
+        }
+        for (i in 1..totalProbes) {
+          if (cancelled.get()) break
+          val rtt = s.pingOnce()
+          if (rtt != null) samples.add(rtt) else failures++
+          onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+          if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(50L) }
+        }
       }
     } else {
-      // Extra warmup probe already ran in resolveReachableEndpoint; now measure pure TCP SYN/SYN-ACK RTT
-      for (i in 1..totalProbes) {
-        if (cancelled.get()) break
-        val rtt = measureTcpRttMs(target.address, target.port, 2500)
-        if (rtt != null) samples.add(rtt) else failures++
-        onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
-        if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(60L) }
+      // Tier 2: Pre-resolved single-RTT TCP connect probe (server ports -> Cloudflare Edge 443)
+      val target = resolveReachableEndpoint(server, 2200)
+      usedFallback = target?.usedFallbackEdge ?: true
+      if (target != null) {
+        protocolLabel =
+          if (usedFallback) "Edge TCP RTT (443)" else "Server TCP RTT (${target.port})"
+        // Extra warmup connect to clear route/ARP cache
+        measureTcpRttMs(target.address, target.port, 2000)
+        for (i in 1..totalProbes) {
+          if (cancelled.get()) break
+          val rtt = measureTcpRttMs(target.address, target.port, 2200)
+          if (rtt != null) samples.add(rtt) else failures++
+          onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+          if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(50L) }
+        }
+      } else {
+        // Tier 3: HTTPS probe fallback only if raw TCP sockets are completely blocked
+        protocolLabel = "HTTPS Fallback"
+        val url = "$CF_DOWN?bytes=0"
+        measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
+        for (i in 1..totalProbes) {
+          if (cancelled.get()) break
+          val rtt = measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
+          if (rtt != null) samples.add(rtt) else failures++
+          onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+          if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(60L) }
+        }
       }
     }
 
     if (samples.isEmpty()) {
-      return PingStats(0.0, 0.0, 0.0, 0.0, 100.0, usedFallback)
+      return PingStats(0.0, 0.0, 0.0, 0.0, 100.0, usedFallback, protocolLabel)
     }
 
     val sorted = samples.sorted()
     val low = sorted.first()
     val high = sorted.last()
-    // Trim the single worst outlier when we have enough samples (closer to Ookla CLI idle latency)
-    val trimmed = if (sorted.size >= 5) sorted.dropLast(1) else sorted
-    val avg = trimmed.average()
+    // Drop top 25% spike outliers (when >= 6 samples) to reflect true idle network latency like Ookla CLI
+    val trimCount = if (sorted.size >= 6) (sorted.size / 4).coerceAtLeast(1) else 0
+    val avg = sorted.dropLast(trimCount).average()
     val jitter =
       if (samples.size >= 2) {
         var sum = 0.0
@@ -237,11 +325,13 @@ class SpeedTestEngine {
       jitterMs = jitter,
       packetLossPct = (failures.toDouble() / totalProbes.toDouble()) * 100.0,
       usedFallbackEdge = usedFallback,
+      protocol = protocolLabel,
     )
   }
 
   fun measureDownload(
     mode: ConnectionMode,
+    server: MatchedServer,
     cancelled: AtomicBoolean,
     onProgress: (progress: Float, mbps: Double, totalBytes: Long, samples: List<Double>) -> Unit,
   ): ThroughputResult {
@@ -255,17 +345,7 @@ class SpeedTestEngine {
     val pool = Executors.newFixedThreadPool(mode.streams + 1)
     val doneLatch = CountDownLatch(mode.streams)
 
-    pool.execute {
-      val edgeAddr = runCatching { InetAddress.getByName(EDGE_HOST) }.getOrNull()
-      runCatching { Thread.sleep(600L) }
-      while (!stopFlag.get() && !cancelled.get()) {
-        val rtt =
-          if (edgeAddr != null) measureTcpRttMs(edgeAddr, 443, 2500)
-          else measureSingleRttMs("$CF_DOWN?bytes=0&p=${System.nanoTime()}", 3000)
-        if (rtt != null) loadedPings.add(rtt)
-        runCatching { Thread.sleep(700L) }
-      }
-    }
+    pool.execute { runLoadedPingLoop(server, stopFlag, cancelled, loadedPings) }
 
     for (w in 0 until mode.streams) {
       pool.execute {
@@ -361,6 +441,7 @@ class SpeedTestEngine {
 
   fun measureUpload(
     mode: ConnectionMode,
+    server: MatchedServer,
     cancelled: AtomicBoolean,
     onProgress: (progress: Float, mbps: Double, totalBytes: Long, samples: List<Double>) -> Unit,
   ): ThroughputResult {
@@ -375,17 +456,7 @@ class SpeedTestEngine {
     val pool = Executors.newFixedThreadPool(streamCount + 1)
     val doneLatch = CountDownLatch(streamCount)
 
-    pool.execute {
-      val edgeAddr = runCatching { InetAddress.getByName(EDGE_HOST) }.getOrNull()
-      runCatching { Thread.sleep(600L) }
-      while (!stopFlag.get() && !cancelled.get()) {
-        val rtt =
-          if (edgeAddr != null) measureTcpRttMs(edgeAddr, 443, 2500)
-          else measureSingleRttMs("$CF_DOWN?bytes=0&up=${System.nanoTime()}", 3000)
-        if (rtt != null) loadedPings.add(rtt)
-        runCatching { Thread.sleep(700L) }
-      }
-    }
+    pool.execute { runLoadedPingLoop(server, stopFlag, cancelled, loadedPings) }
 
     for (w in 0 until streamCount) {
       pool.execute {
@@ -482,25 +553,257 @@ class SpeedTestEngine {
     return ThroughputResult(finalMbps.coerceAtLeast(0.0), finalBytes, finalSamples, loadedAvg)
   }
 
+  private fun runLoadedPingLoop(
+    server: MatchedServer,
+    stopFlag: AtomicBoolean,
+    cancelled: AtomicBoolean,
+    loadedPings: MutableList<Double>,
+  ) {
+    val (host, declaredPort) = parseHostPort(server.host, if (server.isOoklaNode) 8080 else 443)
+    val addr = runCatching { InetAddress.getByName(host) }.getOrNull()
+    val session =
+      if (server.isOoklaNode && addr != null) openOoklaPingSession(addr, declaredPort, 2000)
+      else null
+    if (session != null) {
+      session.use { s ->
+        runCatching { Thread.sleep(500L) }
+        while (!stopFlag.get() && !cancelled.get()) {
+          val rtt = s.pingOnce()
+          if (rtt != null) loadedPings.add(rtt)
+          runCatching { Thread.sleep(650L) }
+        }
+      }
+      return
+    }
+    val edgeAddr = runCatching { InetAddress.getByName(EDGE_HOST) }.getOrNull()
+    runCatching { Thread.sleep(500L) }
+    while (!stopFlag.get() && !cancelled.get()) {
+      val rtt =
+        if (edgeAddr != null) measureTcpRttMs(edgeAddr, 443, 2500)
+        else measureSingleRttMs("$CF_DOWN?bytes=0&lp=${System.nanoTime()}", 3000)
+      if (rtt != null) loadedPings.add(rtt)
+      runCatching { Thread.sleep(650L) }
+    }
+  }
+
   private fun extractIspTokens(isp: String): List<String> {
     val stopWords =
       setOf(
         "pt", "tbk", "inc", "ltd", "llc", "corp", "corporation", "co", "com", "net",
-        "network", "networks", "telecom", "telecommunications", "telekomunikasi",
-        "communications", "indonesia", "persero", "internet", "isp", "services", "group",
+        "persero", "group", "services", "international", "global", "networks", "network",
       )
-    return isp
-      .lowercase(Locale.US)
-      .split(Regex("[^a-z0-9]+"))
-      .filter { it.length >= 3 && it !in stopWords }
-      .distinct()
+    val base =
+      isp
+        .lowercase(Locale.US)
+        .split(Regex("[^a-z0-9]+"))
+        .filter { it.length >= 2 && it !in stopWords }
+        .toMutableSet()
+
+    // Expand common Indonesian & satellite ISP aliases so Speedtest sponsors match accurately
+    val norm = isp.lowercase(Locale.US)
+    val compact = norm.replace(Regex("[^a-z0-9]"), "")
+    if (norm.contains("telekomunikasi") || norm.contains("indihome") || norm.contains("telkom")) {
+      base.add("telkom")
+      base.add("indihome")
+      base.add("telkomsel")
+    }
+    if (norm.contains("linknet") || norm.contains("first media") || compact.contains("firstmedia")) {
+      base.add("first media")
+      base.add("linknet")
+      base.add("firstmedia")
+    }
+    if (norm.contains("indosat") || norm.contains("ooredoo") || norm.contains("hifi") || Regex("""\bioh\b""").containsMatchIn(norm)) {
+      base.add("indosat")
+      base.add("ioh")
+    }
+    if (Regex("""\bxl\b""").containsMatchIn(norm) || norm.contains("axiata")) {
+      base.add("xl")
+      base.add("axiata")
+    }
+    if (norm.contains("starlink") || norm.contains("spacex")) {
+      base.add("starlink")
+      base.add("spacex")
+    }
+    if (compact.contains("starlite")) base.add("starlite")
+    if (Regex("""\bira\b""").containsMatchIn(norm) || compact.contains("iranet") || compact.contains("iraset")) {
+      base.add("ira")
+    }
+    if (norm.contains("biznet")) base.add("biznet")
+    if (norm.contains("myrepublic") || norm.contains("republic")) base.add("myrepublic")
+    if (Regex("""\bmnc\b""").containsMatchIn(norm)) base.add("mnc")
+    if (Regex("""\bcbn\b""").containsMatchIn(norm) || norm.contains("cyberindo")) base.add("cbn")
+    if (norm.contains("oxygen") || norm.contains("moratel")) base.add("moratel")
+    if (norm.contains("icon") || norm.contains("indonesia comnets") || Regex("""\bpln\b""").containsMatchIn(norm)) {
+      base.add("icon")
+    }
+    if (norm.contains("smartfren")) base.add("smartfren")
+    if (compact.contains("balifiber")) base.add("balifiber")
+    if (norm.contains("iforte")) base.add("iforte")
+    if (compact.contains("fiberstar")) base.add("fiberstar")
+    if (norm.contains("hypernet")) base.add("hypernet")
+    if (norm.contains("lintasarta")) base.add("lintasarta")
+    if (norm.contains("nusanet")) base.add("nusanet")
+    if (norm.contains("citranet")) base.add("citranet")
+    if (norm.contains("maxindo")) base.add("maxindo")
+    if (norm.contains("radnet")) base.add("radnet")
+    return base.toList()
+  }
+
+  private fun pickPrimarySearchTerm(isp: String, tokens: List<String>): String? {
+    val norm = isp.lowercase(Locale.US)
+    val compact = norm.replace(Regex("[^a-z0-9]"), "")
+    val genericSkip =
+      setOf(
+        "indonesia", "internet", "telecom", "telecommunications", "communications",
+        "media", "digital", "provider", "data", "solusi", "solution", "solutions",
+        "teknologi", "technology", "jaringan", "akses", "sarana", "mandiri", "utama",
+      )
+    return when {
+      norm.contains("telekomunikasi") || norm.contains("indihome") || norm.contains("telkomsel") ->
+        "Telkom"
+      norm.contains("starlink") || norm.contains("spacex") -> "Starlink"
+      compact.contains("starlite") -> "Starlite"
+      Regex("""\bira\b""").containsMatchIn(norm) -> "IRA"
+      norm.contains("biznet") -> "Biznet"
+      norm.contains("myrepublic") -> "MyRepublic"
+      norm.contains("first media") || norm.contains("linknet") -> "First Media"
+      norm.contains("indosat") || norm.contains("ooredoo") -> "Indosat"
+      norm.contains("axiata") || Regex("""\bxl\b""").containsMatchIn(norm) -> "XL"
+      Regex("""\bcbn\b""").containsMatchIn(norm) || norm.contains("cyberindo") -> "CBN"
+      norm.contains("oxygen") || norm.contains("moratel") -> "Moratelindo"
+      norm.contains("icon") || norm.contains("indonesia comnets") -> "Icon"
+      norm.contains("smartfren") -> "Smartfren"
+      compact.contains("balifiber") -> "BaliFiber"
+      norm.contains("iforte") -> "iForte"
+      compact.contains("fiberstar") -> "FiberStar"
+      norm.contains("hypernet") -> "Hypernet"
+      norm.contains("lintasarta") -> "Lintasarta"
+      else -> tokens.firstOrNull { it.length >= 3 && it !in genericSkip }
+    }
   }
 
   private fun isSponsorMatchingIsp(sponsor: String, ispTokens: List<String>): Boolean {
     if (ispTokens.isEmpty()) return false
     val norm = sponsor.lowercase(Locale.US)
-    return ispTokens.any { token -> norm.contains(token) }
+    val compactSponsor = norm.replace(Regex("[^a-z0-9]"), "")
+    val genericSkip =
+      setOf(
+        "indonesia", "internet", "telecom", "telecommunications", "communications",
+        "media", "digital", "provider", "data", "solusi", "solution", "solutions",
+        "teknologi", "technology", "jaringan", "akses", "sarana", "mandiri", "utama",
+      )
+    return ispTokens.any { token ->
+      if (token in genericSkip) {
+        false
+      } else if (token.length <= 4) {
+        Regex("""\b${Regex.escape(token)}\b""").containsMatchIn(norm)
+      } else {
+        val compactToken = token.replace(Regex("[^a-z0-9]"), "")
+        norm.contains(token) || (compactToken.length >= 5 && compactSponsor.contains(compactToken))
+      }
+    }
   }
+
+  private class OoklaPingSession(
+    private val socket: Socket,
+    private val writer: BufferedWriter,
+    private val reader: BufferedReader,
+    private val activeSockets: CopyOnWriteArrayList<Socket>,
+  ) : Closeable {
+    fun pingOnce(): Double? =
+      try {
+        val ts = System.currentTimeMillis()
+        val startNs = System.nanoTime()
+        writer.write("PING $ts\n")
+        writer.flush()
+        val line = reader.readLine() ?: return null
+        val rtt = (System.nanoTime() - startNs) / 1_000_000.0
+        if (line.startsWith("PONG", ignoreCase = true)) rtt else null
+      } catch (_: Exception) {
+        null
+      }
+
+    override fun close() {
+      runCatching {
+        writer.write("QUIT\n")
+        writer.flush()
+      }
+      activeSockets.remove(socket)
+      runCatching { socket.close() }
+    }
+  }
+
+  private fun openOoklaPingSession(
+    address: InetAddress,
+    port: Int,
+    timeoutMs: Int,
+  ): OoklaPingSession? {
+    val socket = Socket()
+    activeSockets.add(socket)
+    return try {
+      socket.tcpNoDelay = true
+      socket.soTimeout = timeoutMs
+      socket.connect(InetSocketAddress(address, port), timeoutMs)
+      val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.US_ASCII))
+      val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.US_ASCII))
+      writer.write("HI\n")
+      writer.flush()
+      val greeting = reader.readLine()
+      if (greeting != null && greeting.startsWith("HELLO", ignoreCase = true)) {
+        OoklaPingSession(socket, writer, reader, activeSockets)
+      } else {
+        activeSockets.remove(socket)
+        runCatching { socket.close() }
+        null
+      }
+    } catch (_: Exception) {
+      activeSockets.remove(socket)
+      runCatching { socket.close() }
+      null
+    }
+  }
+
+  private fun probeServerBestRttMs(srv: MatchedServer, timeoutMs: Int): Double? {
+    val (host, declaredPort) = parseHostPort(srv.host, 8080)
+    val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return null
+    val session = openOoklaPingSession(addr, declaredPort, timeoutMs)
+    if (session != null) {
+      return session.use { s ->
+        // Warmup then measure twice, keeping the lower true RTT
+        s.pingOnce()
+        val r1 = s.pingOnce()
+        val r2 = s.pingOnce()
+        listOfNotNull(r1, r2).minOrNull()
+      }
+    }
+    val ports = listOf(declaredPort, 443, 80).distinct()
+    for (p in ports) {
+      val warm = measureTcpRttMs(addr, p, timeoutMs) ?: continue
+      return measureTcpRttMs(addr, p, timeoutMs) ?: warm
+    }
+    return null
+  }
+
+  private fun haversineKm(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Int {
+    val r = 6371.0
+    val dLat = Math.toRadians(lat2 - lat1)
+    val dLon = Math.toRadians(lon2 - lon1)
+    val a =
+      sin(dLat / 2.0).pow(2) +
+        cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2.0).pow(2)
+    return (2.0 * r * asin(sqrt(a))).toInt()
+  }
+
+  private fun extractXmlAttr(tag: String, attr: String): String? =
+    Regex("""\b${Regex.escape(attr)}="([^"]*)"""").find(tag)?.groupValues?.getOrNull(1)
+
+  private fun unescapeXml(value: String): String =
+    value
+      .replace("&amp;", "&")
+      .replace("&quot;", "\"")
+      .replace("&apos;", "'")
+      .replace("&lt;", "<")
+      .replace("&gt;", ">")
 
   private data class ResolvedTarget(
     val address: InetAddress,
@@ -614,7 +917,7 @@ class SpeedTestEngine {
     conn.useCaches = false
     conn.setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
     conn.setRequestProperty("Pragma", "no-cache")
-    conn.setRequestProperty("User-Agent", "NetCLI-Speed/2.0")
+    conn.setRequestProperty("User-Agent", "NetCLI-Speed/3.0")
     conn.instanceFollowRedirects = true
     return conn
   }
@@ -629,8 +932,9 @@ class SpeedTestEngine {
     private const val CF_META = "$CF_BASE/meta"
     private const val CF_DOWN = "$CF_BASE/__down"
     private const val CF_UP = "$CF_BASE/__up"
+    private const val OOKLA_CONFIG_URL = "https://www.speedtest.net/speedtest-config.php"
     private const val OOKLA_SERVERS_API =
-      "https://www.speedtest.net/api/js/servers?engine=js&limit=15&https_functional=true"
+      "https://www.speedtest.net/api/js/servers?engine=js&limit=25&https_functional=true"
     private const val DOWNLOAD_DURATION_MS = 6500L
     private const val UPLOAD_DURATION_MS = 6500L
     private const val SAMPLE_INTERVAL_MS = 120L

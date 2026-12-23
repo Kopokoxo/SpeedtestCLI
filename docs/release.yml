@@ -105,7 +105,7 @@ jobs:
 
           mkdir -p dist
           APP_VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
-          VERSION_TAG="v${APP_VERSION:-2.0}"
+          VERSION_TAG="v${APP_VERSION:-3.0}"
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             VERSION_TAG="${GITHUB_REF_NAME}"
           fi
@@ -120,11 +120,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.version_tag }}
-          name: NetCLI Speed ${{ env.version_tag }}
+          name: NetCLI Speed ${{ env.version_tag }} (Latest)
           body: |
-            Rilis pribadi **NetCLI Speed ${{ env.version_tag }}** (AOSP pure Android, ultra-ringan ${{ env.apk_size }}).
+            Rilis pribadi **NetCLI Speed ${{ env.version_tag }}** (AOSP pure Android, ultra-ringan **${{ env.apk_size }}**).
 
-            - Unduh file APK di bagian **Assets** di bawah ini.
+            ### Ringkasan Pembaruan
+            - **v3.0 (Latest):** Pengukuran ping TCP socket langsung (1 RTT) yang akurat (tanpa overhead DNS/TLS/redirect), port server sesuai host Speedtest, dan otomatis mencocokkan server sesuai ISP & Wi-Fi aktif.
+            - **v2.0:** Menghapus tab Server agar lebih ringkas (hanya **Tes** & **Riwayat**) serta menambah badge versi di header.
+
+            - Unduh file **`NetCLI-Speed-${{ env.version_tag }}.apk`** di bagian **Assets** di bawah ini.
             - Hanya untuk pemakaian pribadi.
           files: ${{ env.apk_path }}
           fail_on_unmatched_files: true

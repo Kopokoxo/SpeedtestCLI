@@ -55,6 +55,8 @@ data class ClientMeta(
   val city: String = "-",
   val country: String = "-",
   val colo: String = "-",
+  val lat: Double? = null,
+  val lon: Double? = null,
 )
 
 data class MatchedServer(
@@ -143,7 +145,7 @@ object CliFormatter {
     val downMBs = result.downloadMbps / 8.0
     val upMBs = result.uploadMbps / 8.0
     return buildString {
-      appendLine("   NetCLI Speed v2.0 (Ookla-CLI Style)")
+      appendLine("   NetCLI Speed v3.0 (Ookla-CLI Style)")
       appendLine()
       appendLine("      Server: ${result.serverSponsor} - ${result.serverName} (id: ${result.serverId})")
       appendLine("         ISP: ${result.isp}")
@@ -175,7 +177,7 @@ object CliFormatter {
     return buildString {
       appendLine("{")
       appendLine("  \"type\": \"result\",")
-      appendLine("  \"version\": \"2.0\",")
+      appendLine("  \"version\": \"3.0\",")
       appendLine("  \"timestamp\": \"${formatIsoUtc(result.timestampMs)}\",")
       appendLine("  \"ping\": {")
       appendLine("    \"jitter\": ${String.format(Locale.US, "%.2f", result.jitterMs)},")

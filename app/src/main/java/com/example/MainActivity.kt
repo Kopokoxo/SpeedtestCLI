@@ -308,7 +308,7 @@ class MainActivity : Activity() {
           )
           addView(
             TextView(this@MainActivity).apply {
-              text = "v2.0"
+              text = "v3.0"
               setTextColor(palette.onPrimaryContainer)
               setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
               typeface = AOSP_MONO
@@ -708,7 +708,7 @@ class MainActivity : Activity() {
 
     col.addView(
       TextView(this).apply {
-        text = "NetCLI Speed v2.0 · Auto ISP Server"
+        text = "NetCLI Speed v3.0 · Auto ISP Server"
         setTextColor(palette.onSurfaceVariant)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         gravity = Gravity.CENTER
@@ -1313,9 +1313,7 @@ class MainActivity : Activity() {
           pingMs = pingStats.avgMs
           jitterMs = pingStats.jitterMs
           packetLossPct = pingStats.packetLossPct
-          if (pingStats.usedFallbackEdge) {
-            appendLog("  Info: Ping langsung dialihkan ke Edge CDN.")
-          }
+          appendLog("  Protokol: ${pingStats.protocol}")
           appendLog(
             "  Ping: ${CliFormatter.formatMs(pingStats.avgMs)} ms | Jitter: ${CliFormatter.formatMs(pingStats.jitterMs)} ms | Loss: ${String.format(Locale.US, "%.1f", pingStats.packetLossPct)}%"
           )
@@ -1327,7 +1325,7 @@ class MainActivity : Activity() {
         }
 
         val dl =
-          engine.measureDownload(snapMode, testCancelled) { prog, mbps, bytes, samples ->
+          engine.measureDownload(snapMode, matched, testCancelled) { prog, mbps, bytes, samples ->
             postUi {
               if (!testCancelled.get()) {
                 phaseProgress = prog
@@ -1357,7 +1355,7 @@ class MainActivity : Activity() {
         }
 
         val ul =
-          engine.measureUpload(snapMode, testCancelled) { prog, mbps, bytes, samples ->
+          engine.measureUpload(snapMode, matched, testCancelled) { prog, mbps, bytes, samples ->
             postUi {
               if (!testCancelled.get()) {
                 phaseProgress = prog
