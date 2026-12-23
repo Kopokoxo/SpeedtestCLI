@@ -104,13 +104,16 @@ jobs:
           fi
 
           mkdir -p dist
-          VERSION_TAG="v2.0"
+          APP_VERSION=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_TAG="v${APP_VERSION:-2.0}"
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             VERSION_TAG="${GITHUB_REF_NAME}"
           fi
           cp "$APK_SRC" "dist/NetCLI-Speed-${VERSION_TAG}.apk"
+          APK_SIZE=$(du -h "dist/NetCLI-Speed-${VERSION_TAG}.apk" | cut -f1)
           echo "version_tag=${VERSION_TAG}" >> "$GITHUB_ENV"
           echo "apk_path=dist/NetCLI-Speed-${VERSION_TAG}.apk" >> "$GITHUB_ENV"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_ENV"
           ls -lh "dist/NetCLI-Speed-${VERSION_TAG}.apk"
 
       - name: Publish GitHub Release
@@ -119,7 +122,7 @@ jobs:
           tag_name: ${{ env.version_tag }}
           name: NetCLI Speed ${{ env.version_tag }}
           body: |
-            Rilis pribadi **NetCLI Speed ${{ env.version_tag }}** (AOSP pure Android, ultra-ringan ~161 KB).
+            Rilis pribadi **NetCLI Speed ${{ env.version_tag }}** (AOSP pure Android, ultra-ringan ${{ env.apk_size }}).
 
             - Unduh file APK di bagian **Assets** di bawah ini.
             - Hanya untuk pemakaian pribadi.
