@@ -1,0 +1,6 @@
+{
+  "name": "NetCLI Speed",
+  "description": "Aplikasi speedtest ringan, cepat, dan minimal terinspirasi dari Ookla Speedtest CLI dengan pengukuran latensi, jitter, download, upload real-time serta keluaran Human, JSON, dan CSV.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
