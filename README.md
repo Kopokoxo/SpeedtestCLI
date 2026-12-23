@@ -1,7 +1,7 @@
 # NetCLI Speed
 
-![Versi](https://img.shields.io/badge/versi-v3.0%20(Latest)-1A73E8?style=flat-square)
-![Ukuran APK](https://img.shields.io/badge/ukuran%20APK-~276%20KB-137333?style=flat-square)
+![Versi](https://img.shields.io/badge/versi-v4.0%20(Latest)-1A73E8?style=flat-square)
+![Ukuran APK](https://img.shields.io/badge/ukuran%20APK-~277%20KB-137333?style=flat-square)
 ![Platform](https://img.shields.io/badge/Android-7.0%2B%20(API%2024--37)-3DDC84?style=flat-square)
 ![Lisensi](https://img.shields.io/badge/penggunaan-pribadi%20(private)-57606F?style=flat-square)
 
@@ -11,21 +11,23 @@
 
 ---
 
-## Rilis & Unduhan (v3.0 Latest · v2.0 · v1.0)
+## Rilis & Unduhan (v4.0 Latest · v3.0 · v2.0 · v1.0)
 
 | Versi | Status | Ukuran APK | Ringkasan Pembaruan |
 | :--- | :--- | :--- | :--- |
-| **`v3.0`** | **Latest** | **~277 KB** | Protokol publik **Ookla Speedtest** (`speedtest-config.php` untuk nama ISP/IP/koordinat asli + sesi persisten **TCP `HI`/`PING`/`PONG`** port 8080) & auto-match **semua ISP secara dinamis** (termasuk Starlink/SpaceX, Starlite, IRA, Telkom/IndiHome, Biznet, MyRepublic, First Media, XL, Indosat, Icon, dll.). |
+| **`v4.0`** | **Latest** | **~277 KB** | Tampilan **Tes** tanpa kartu nama server di atas gauge, kartu **Riwayat** ringkas (hanya **Ping**, **↓ Download**, **↑ Upload**), dan ping **ICMP `/system/bin/ping` native** yang jauh lebih rendah & akurat. |
+| **`v3.0`** | Sebelumnya | **~276 KB** | Protokol publik **Ookla Speedtest** (`speedtest-config.php` + sesi persisten **TCP `HI`/`PING`/`PONG`** port 8080) & auto-match **semua ISP secara dinamis** (Starlite, Starlink/SpaceX, IRA, Telkom/IndiHome, Biznet, dll.). |
 | **`v2.0`** | Sebelumnya | **~146 KB** | Menghapus tab **Server** agar ringkas (hanya **Tes** & **Riwayat**), koneksi otomatis Cloudflare Edge, dan badge versi di header. |
 | **`v1.0`** | Awal | **~161 KB** | Rilis pertama AOSP pure Android (0 dependensi pihak ketiga) dengan output CLI Human/JSON/CSV dan riwayat SQLite lokal. |
 
-- **Cara Unduh APK Terbaru (`v3.0`):** Buka tab **Releases** di sisi kanan halaman utama repositori GitHub ini, lalu unduh **`NetCLI-Speed-v3.0.apk`**.
+- **Cara Unduh APK Terbaru (`v4.0`):** Buka tab **Releases** di sisi kanan halaman utama repositori GitHub ini, lalu unduh **`NetCLI-Speed-v4.0.apk`**.
 - **Minimal Android:** Android 7.0 Nougat (API 24) ke atas.
 
-### Detail Perubahan Terbaru (`v3.0`)
-- **Ping & Loaded Ping Akurat (`Ookla TCP PING/PONG`):** Membuka 1 koneksi TCP persisten ke port 8080 server Ookla (`HI` → `HELLO` → 2× warmup + 10× `PING`/`PONG` tanpa overhead handshake/DNS/TLS berulang), serta membuang 25% lonjakan tertinggi seperti Ookla CLI.
-- **Nama ISP Akurat Sesuai Wi-Fi Aktif:** Mengambil nama ISP, IP publik, dan koordinat langsung dari **`speedtest-config.php`** milik Speedtest.net (bukan hanya BGP `asOrganization` Cloudflare), ditambah pencarian server langsung berdasarkan alias ISP Indonesia.
-- **Badge Versi `v3.0`:** Diperbarui pada header aplikasi, footer, User-Agent, serta output CLI/JSON (`"version": "3.0"`).
+### Detail Perubahan Terbaru (`v4.0`)
+- **UI Lebih Bersih:** Kartu nama server di atas speedtest dihilangkan (pencocokan ISP & Wi-Fi tetap berjalan otomatis di latar belakang).
+- **Riwayat Minimalis:** Setiap item riwayat hanya menampilkan **Ping**, **↓ Download**, dan **↑ Upload** beserta tombol hapus.
+- **Ping ICMP Native + Floor RTT:** Mengutamakan `/system/bin/ping` langsung ke IP server (fallback Ookla TCP `PING`/`PONG` → TCP RTT), menghitung rata-rata separuh sampel terendah, dan memperketat toleransi pemilihan server ISP menjadi **+5 ms**.
+- **Badge Versi `v4.0`:** Diperbarui pada header aplikasi, footer, User-Agent, serta output CLI/JSON (`"version": "4.0"`).
 
 ### Detail Perubahan `v2.0`
 - Menghapus tab **Server** agar antarmuka lebih ringkas dan fokus pada **Tes** dan **Riwayat**.
@@ -80,7 +82,7 @@ Output APK berada di `app/build/outputs/apk/debug/app-debug.apk`.
 Agar push awal dari AI Studio tidak terblokir izin `workflow`, template workflow disimpan di **`docs/release.yml`**.
 1. Buka **Settings → Actions → General → Workflow permissions**, pilih **Read and write permissions**, lalu klik **Save**.
 2. Buka tab **Actions** → **New workflow** → **set up a workflow yourself**, beri nama **`.github/workflows/release.yml`**, salin isi dari **`docs/release.yml`**, lalu commit ke `main`.
-3. GitHub Actions akan otomatis membaca `versionName` dari `app/build.gradle.kts`, membangun **`NetCLI-Speed-v3.0.apk`**, dan menerbitkannya sebagai **Latest** di bagian **Releases** halaman utama repo Anda.
+3. GitHub Actions akan otomatis membaca `versionName` dari `app/build.gradle.kts`, membangun **`NetCLI-Speed-v4.0.apk`**, dan menerbitkannya sebagai **Latest** di bagian **Releases** halaman utama repo Anda.
 
 ---
 

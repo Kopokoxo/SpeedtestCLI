@@ -145,7 +145,7 @@ object CliFormatter {
     val downMBs = result.downloadMbps / 8.0
     val upMBs = result.uploadMbps / 8.0
     return buildString {
-      appendLine("   NetCLI Speed v3.0 (Ookla-CLI Style)")
+      appendLine("   NetCLI Speed v4.0 (Ookla-CLI Style)")
       appendLine()
       appendLine("      Server: ${result.serverSponsor} - ${result.serverName} (id: ${result.serverId})")
       appendLine("         ISP: ${result.isp}")
@@ -177,7 +177,7 @@ object CliFormatter {
     return buildString {
       appendLine("{")
       appendLine("  \"type\": \"result\",")
-      appendLine("  \"version\": \"3.0\",")
+      appendLine("  \"version\": \"4.0\",")
       appendLine("  \"timestamp\": \"${formatIsoUtc(result.timestampMs)}\",")
       appendLine("  \"ping\": {")
       appendLine("    \"jitter\": ${String.format(Locale.US, "%.2f", result.jitterMs)},")

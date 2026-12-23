@@ -55,8 +55,13 @@ class SpeedTestEngine {
   private val uploadBlock: ByteArray = ByteArray(64 * 1024).also { Random(42).nextBytes(it) }
   private val activeConnections = CopyOnWriteArrayList<HttpURLConnection>()
   private val activeSockets = CopyOnWriteArrayList<Socket>()
+  private val activePingProcesses = CopyOnWriteArrayList<Process>()
 
   fun abortActiveConnections() {
+    for (proc in activePingProcesses) {
+      runCatching { proc.destroy() }
+    }
+    activePingProcesses.clear()
     for (conn in activeConnections) {
       runCatching { conn.disconnect() }
     }
@@ -218,8 +223,8 @@ class SpeedTestEngine {
     val bestOverall = results.filter { it.pingMs != null }.minByOrNull { it.pingMs!! }
     val bestIsp = results.filter { it.isIspMatch && it.pingMs != null }.minByOrNull { it.pingMs!! }
 
-    // Prefer matching ISP node if reachable and within 15 ms of the fastest local node
-    if (bestIsp != null && (bestOverall == null || bestIsp.pingMs!! <= bestOverall.pingMs!! + 15.0)) {
+    // Prefer matching ISP node only if within 5 ms of the fastest local node (prevents inflated ping)
+    if (bestIsp != null && (bestOverall == null || bestIsp.pingMs!! <= bestOverall.pingMs!! + 5.0)) {
       return bestIsp
     }
     if (bestOverall != null) return bestOverall
@@ -228,73 +233,90 @@ class SpeedTestEngine {
   }
 
   /**
-   * Measures idle ping, jitter, and packet loss using OoklaServer's persistent TCP HI -> PING/PONG
-   * session on port 8080 first, falling back to single-RTT TCP connect probes if blocked.
+   * Measures true low-overhead idle ping, jitter, and packet loss:
+   * Tier 0: native kernel ICMP /system/bin/ping (exact L3 RTT, zero Java/TCP/TLS overhead)
+   * Tier 1: persistent OoklaServer TCP HI -> PING/PONG on port 8080
+   * Tier 2: pre-resolved single-RTT TCP connect probe
+   * Tier 3: HTTPS probe fallback
    */
   fun measurePingStats(
     server: MatchedServer,
     cancelled: AtomicBoolean,
     onProgress: (progress: Float, latestMs: Double?) -> Unit,
   ): PingStats {
-    val totalProbes = 10
+    val totalProbes = 8
     val samples = mutableListOf<Double>()
     var failures = 0
     var usedFallback = false
-    var protocolLabel = "Ookla TCP PING/PONG"
+    var protocolLabel = "ICMP Ping"
 
     val (host, declaredPort) = parseHostPort(server.host, if (server.isOoklaNode) 8080 else 443)
     val resolvedAddr = runCatching { InetAddress.getByName(host) }.getOrNull()
+    val ipLiteral = resolvedAddr?.hostAddress
 
-    // Tier 1: Persistent OoklaServer TCP HI / PING / PONG (exact same protocol as Ookla CLI)
-    var session =
-      if (server.isOoklaNode && resolvedAddr != null) {
-        openOoklaPingSession(resolvedAddr, declaredPort, 2200)
-      } else {
-        null
+    // Tier 0: Native Android kernel ICMP ping (lowest true latency when allowed by network)
+    if (ipLiteral != null && isValidIpLiteral(ipLiteral) && !cancelled.get()) {
+      val icmp = runIcmpPingBatch(ipLiteral, totalProbes, cancelled, onProgress)
+      if (icmp.samples.isNotEmpty()) {
+        samples.addAll(icmp.samples)
+        failures = icmp.failures
+        protocolLabel = "ICMP Ping ($ipLiteral)"
       }
+    }
 
-    if (session != null) {
-      protocolLabel = "Ookla TCP PONG ($declaredPort)"
-      session.use { s ->
-        // 2 warmup probes discarded to eliminate Wi-Fi power-save wake-up latency
-        repeat(2) {
-          if (!cancelled.get()) s.pingOnce()
+    // Tier 1: Persistent OoklaServer TCP HI / PING / PONG
+    if (samples.isEmpty() && !cancelled.get()) {
+      val session =
+        if (server.isOoklaNode && resolvedAddr != null) {
+          openOoklaPingSession(resolvedAddr, declaredPort, 2000)
+        } else {
+          null
         }
-        for (i in 1..totalProbes) {
-          if (cancelled.get()) break
-          val rtt = s.pingOnce()
-          if (rtt != null) samples.add(rtt) else failures++
-          onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
-          if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(50L) }
-        }
-      }
-    } else {
-      // Tier 2: Pre-resolved single-RTT TCP connect probe (server ports -> Cloudflare Edge 443)
-      val target = resolveReachableEndpoint(server, 2200)
-      usedFallback = target?.usedFallbackEdge ?: true
-      if (target != null) {
-        protocolLabel =
-          if (usedFallback) "Edge TCP RTT (443)" else "Server TCP RTT (${target.port})"
-        // Extra warmup connect to clear route/ARP cache
-        measureTcpRttMs(target.address, target.port, 2000)
-        for (i in 1..totalProbes) {
-          if (cancelled.get()) break
-          val rtt = measureTcpRttMs(target.address, target.port, 2200)
-          if (rtt != null) samples.add(rtt) else failures++
-          onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
-          if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(50L) }
+
+      if (session != null) {
+        protocolLabel = "Ookla TCP PONG ($declaredPort)"
+        session.use { s ->
+          // 3 warmup probes discarded to eliminate Wi-Fi radio wake-up latency
+          repeat(3) {
+            if (!cancelled.get()) s.pingOnce()
+          }
+          for (i in 1..totalProbes) {
+            if (cancelled.get()) break
+            val rtt = s.pingOnce()
+            if (rtt != null) samples.add(rtt) else failures++
+            onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+            if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(45L) }
+          }
         }
       } else {
-        // Tier 3: HTTPS probe fallback only if raw TCP sockets are completely blocked
-        protocolLabel = "HTTPS Fallback"
-        val url = "$CF_DOWN?bytes=0"
-        measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
-        for (i in 1..totalProbes) {
-          if (cancelled.get()) break
-          val rtt = measureSingleRttMs("$url&t=${System.nanoTime()}", 3500)
-          if (rtt != null) samples.add(rtt) else failures++
-          onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
-          if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(60L) }
+        // Tier 2: Pre-resolved single-RTT TCP connect probe
+        val target = resolveReachableEndpoint(server, 2000)
+        usedFallback = target?.usedFallbackEdge ?: true
+        if (target != null) {
+          protocolLabel =
+            if (usedFallback) "Edge TCP RTT (443)" else "Server TCP RTT (${target.port})"
+          repeat(2) {
+            if (!cancelled.get()) measureTcpRttMs(target.address, target.port, 1800)
+          }
+          for (i in 1..totalProbes) {
+            if (cancelled.get()) break
+            val rtt = measureTcpRttMs(target.address, target.port, 2000)
+            if (rtt != null) samples.add(rtt) else failures++
+            onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+            if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(45L) }
+          }
+        } else {
+          // Tier 3: HTTPS probe fallback only if ICMP and raw TCP sockets are blocked
+          protocolLabel = "HTTPS Fallback"
+          val url = "$CF_DOWN?bytes=0"
+          measureSingleRttMs("$url&t=${System.nanoTime()}", 3000)
+          for (i in 1..totalProbes) {
+            if (cancelled.get()) break
+            val rtt = measureSingleRttMs("$url&t=${System.nanoTime()}", 3000)
+            if (rtt != null) samples.add(rtt) else failures++
+            onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
+            if (i < totalProbes && !cancelled.get()) runCatching { Thread.sleep(50L) }
+          }
         }
       }
     }
@@ -306,9 +328,9 @@ class SpeedTestEngine {
     val sorted = samples.sorted()
     val low = sorted.first()
     val high = sorted.last()
-    // Drop top 25% spike outliers (when >= 6 samples) to reflect true idle network latency like Ookla CLI
-    val trimCount = if (sorted.size >= 6) (sorted.size / 4).coerceAtLeast(1) else 0
-    val avg = sorted.dropLast(trimCount).average()
+    // Use lower-half mean (floor RTT) so Wi-Fi beacon/power-save spikes don't inflate reported ping
+    val floorCount = (sorted.size / 2).coerceAtLeast(1)
+    val avg = sorted.take(floorCount).average()
     val jitter =
       if (samples.size >= 2) {
         var sum = 0.0
@@ -763,9 +785,72 @@ class SpeedTestEngine {
     }
   }
 
+  private data class IcmpBatchResult(val samples: List<Double>, val failures: Int)
+
+  private fun isValidIpLiteral(value: String): Boolean =
+    Regex("""^[0-9a-fA-F.:]+$""").matches(value) && value.length <= 45
+
+  private fun runIcmpPingBatch(
+    ipLiteral: String,
+    count: Int,
+    cancelled: AtomicBoolean,
+    onProgress: ((progress: Float, latestMs: Double?) -> Unit)?,
+  ): IcmpBatchResult {
+    val samples = mutableListOf<Double>()
+    val timeRegex = Regex("""time[=<]\s*([\d.]+)\s*ms""")
+    val proc =
+      try {
+        val bin = if (ipLiteral.contains(':')) "/system/bin/ping6" else "/system/bin/ping"
+        ProcessBuilder(bin, "-n", "-c", count.toString(), "-i", "0.2", "-W", "1", ipLiteral)
+          .redirectErrorStream(true)
+          .start()
+      } catch (_: Exception) {
+        return IcmpBatchResult(emptyList(), count)
+      }
+    activePingProcesses.add(proc)
+    var seen = 0
+    try {
+      BufferedReader(InputStreamReader(proc.inputStream)).use { reader ->
+        while (!cancelled.get()) {
+          val line = reader.readLine() ?: break
+          val match = timeRegex.find(line)
+          if (match != null) {
+            val ms = match.groupValues[1].toDoubleOrNull()
+            if (ms != null && ms >= 0.0) {
+              samples.add(ms)
+              seen++
+              onProgress?.invoke(
+                (seen.toFloat() / count.toFloat()).coerceIn(0f, 1f),
+                ms,
+              )
+            }
+          }
+        }
+      }
+      if (cancelled.get()) {
+        runCatching { proc.destroy() }
+      } else {
+        runCatching { proc.waitFor(2500L, TimeUnit.MILLISECONDS) }
+      }
+    } catch (_: Exception) {
+      // handled cleanly by caller
+    } finally {
+      activePingProcesses.remove(proc)
+      runCatching { proc.destroy() }
+    }
+    val failures = (count - samples.size).coerceAtLeast(0)
+    return IcmpBatchResult(samples, failures)
+  }
+
   private fun probeServerBestRttMs(srv: MatchedServer, timeoutMs: Int): Double? {
     val (host, declaredPort) = parseHostPort(srv.host, 8080)
     val addr = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return null
+    val ip = addr.hostAddress
+    if (ip != null && isValidIpLiteral(ip)) {
+      val icmp = runIcmpPingBatch(ip, 2, AtomicBoolean(false), null)
+      val minIcmp = icmp.samples.minOrNull()
+      if (minIcmp != null) return minIcmp
+    }
     val session = openOoklaPingSession(addr, declaredPort, timeoutMs)
     if (session != null) {
       return session.use { s ->
@@ -917,7 +1002,7 @@ class SpeedTestEngine {
     conn.useCaches = false
     conn.setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
     conn.setRequestProperty("Pragma", "no-cache")
-    conn.setRequestProperty("User-Agent", "NetCLI-Speed/3.0")
+    conn.setRequestProperty("User-Agent", "NetCLI-Speed/4.0")
     conn.instanceFollowRedirects = true
     return conn
   }
