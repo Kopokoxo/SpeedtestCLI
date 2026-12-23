@@ -2,13 +2,13 @@ package com.example.data.network
 
 import com.example.data.model.ClientMeta
 import com.example.data.model.ConnectionMode
-import com.example.data.model.ServerSource
-import com.example.data.model.SpeedServer
+import com.example.data.model.MatchedServer
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Collections
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -36,7 +36,7 @@ data class ThroughputResult(
   val loadedPingMs: Double,
 )
 
-/** Zero-dependency pure Android HTTPS speedtest engine modeled on Ookla CLI workflow. */
+/** Ultra-light zero-dependency speedtest engine with automatic ISP/network server matching. */
 class SpeedTestEngine {
 
   private val uploadBlock: ByteArray = ByteArray(64 * 1024).also { Random(42).nextBytes(it) }
@@ -76,62 +76,94 @@ class SpeedTestEngine {
     }
   }
 
-  fun fetchServers(): Pair<List<SpeedServer>, Boolean> {
-    val list = mutableListOf(DEFAULT_EDGE_SERVERS.first())
-    var fetchedOokla = false
+  /** Automatically selects the best Ookla server matching the user's connected ISP and location. */
+  fun resolveBestServerForIsp(meta: ClientMeta): MatchedServer {
+    val edgeFallback =
+      MatchedServer(
+        id = EDGE_ID,
+        sponsor = EDGE_SPONSOR,
+        name = if (meta.colo != "-" && meta.colo.isNotBlank()) meta.colo else EDGE_NAME,
+        country = if (meta.country != "-" && meta.country.isNotBlank()) meta.country else EDGE_COUNTRY,
+        host = "speed.cloudflare.com",
+        isIspMatch = false,
+        isOoklaNode = false,
+      )
+
+    val candidates = mutableListOf<MatchedServer>()
+    val ispTokens = extractIspTokens(meta.isp)
 
     try {
-      val raw = httpGetString(OOKLA_SERVERS_API, 7000)
+      val raw = httpGetString(OOKLA_SERVERS_API, 6500)
       val arr = JSONArray(raw)
       for (i in 0 until arr.length()) {
         val obj = arr.optJSONObject(i) ?: continue
         val id = obj.optString("id", "").ifBlank { continue }
         val host = obj.optString("host", "").ifBlank { continue }
-        val sponsor = obj.optString("sponsor", "").ifBlank { "Ookla Node" }
-        val name = obj.optString("name", "").ifBlank { "Server" }
-        val country = obj.optString("country", "").ifBlank { "-" }
+        val sponsor = obj.optString("sponsor", "").ifBlank { "Speedtest Node" }
+        val name = obj.optString("name", "").ifBlank { meta.city }
+        val country = obj.optString("country", "").ifBlank { meta.country }
         val distance = obj.optDouble("distance", -1.0).takeIf { it >= 0.0 }?.toInt()
-        list.add(
-          SpeedServer(
+        val matched = isSponsorMatchingIsp(sponsor, ispTokens)
+        candidates.add(
+          MatchedServer(
             id = id,
             sponsor = sponsor,
             name = name,
             country = country,
             host = host,
             distanceKm = distance,
-            source = ServerSource.OOKLA_LIST,
+            isIspMatch = matched,
+            isOoklaNode = true,
           )
         )
       }
-      fetchedOokla = list.size > 1
     } catch (_: Exception) {
-      fetchedOokla = false
+      return edgeFallback
     }
 
-    if (!fetchedOokla) {
-      list.addAll(DEFAULT_EDGE_SERVERS.drop(1))
-    }
+    if (candidates.isEmpty()) return edgeFallback
 
-    return list to fetchedOokla
-  }
+    // Prioritize servers matching the connected ISP first, then closest distance
+    val ordered =
+      candidates
+        .sortedWith(
+          compareBy<MatchedServer> { !it.isIspMatch }
+            .thenBy { it.distanceKm ?: Int.MAX_VALUE }
+        )
+        .take(5)
 
-  fun probeSinglePing(server: SpeedServer): Double? {
-    val targets =
-      if (server.source == ServerSource.EDGE_CDN) {
-        listOf("$CF_DOWN?bytes=0&p=${System.nanoTime()}")
-      } else {
-        val h = cleanHost(server.host)
-        listOf("https://$h/", "http://$h/")
+    // Probe RTT quickly in parallel to pick the most responsive reachable candidate
+    val pool = Executors.newFixedThreadPool(ordered.size.coerceAtMost(4))
+    val results = Collections.synchronizedList(mutableListOf<MatchedServer>())
+    val latch = CountDownLatch(ordered.size)
+
+    for (srv in ordered) {
+      pool.execute {
+        try {
+          val h = cleanHost(srv.host)
+          val rtt = measureSingleRttMs("https://$h/", 2500) ?: measureSingleRttMs("http://$h/", 2200)
+          results.add(srv.copy(pingMs = rtt))
+        } finally {
+          latch.countDown()
+        }
       }
-    for (url in targets) {
-      val ms = measureSingleRttMs(url, 4000)
-      if (ms != null) return ms
     }
-    return null
+    runCatching { latch.await(4000L, TimeUnit.MILLISECONDS) }
+    pool.shutdownNow()
+
+    val reachableIsp =
+      results.filter { it.isIspMatch && it.pingMs != null }.minByOrNull { it.pingMs!! }
+    if (reachableIsp != null) return reachableIsp
+
+    val bestReachable = results.filter { it.pingMs != null }.minByOrNull { it.pingMs!! }
+    if (bestReachable != null) return bestReachable
+
+    // Even if direct HTTP HEAD/GET is blocked by firewall, still surface the best ISP metadata match
+    return ordered.firstOrNull() ?: edgeFallback
   }
 
   fun measurePingStats(
-    server: SpeedServer,
+    server: MatchedServer,
     cancelled: AtomicBoolean,
     onProgress: (progress: Float, latestMs: Double?) -> Unit,
   ): PingStats {
@@ -141,32 +173,24 @@ class SpeedTestEngine {
     var usedFallback = false
 
     var activeUrl =
-      if (server.source == ServerSource.OOKLA_LIST) {
-        "https://${cleanHost(server.host)}/"
-      } else {
-        "$CF_DOWN?bytes=0"
-      }
+      if (server.isOoklaNode) "https://${cleanHost(server.host)}/"
+      else "$CF_DOWN?bytes=0"
 
-    // Warmup DNS + TLS
-    val warmup = measureSingleRttMs(activeUrl, 4500)
-    if (warmup == null && server.source == ServerSource.OOKLA_LIST && !cancelled.get()) {
+    // Warmup DNS + TLS handshake
+    val warmup = measureSingleRttMs(probeUrl(activeUrl), 4000)
+    if (warmup == null && server.isOoklaNode && !cancelled.get()) {
       activeUrl = "$CF_DOWN?bytes=0"
       usedFallback = true
-      measureSingleRttMs(activeUrl, 4500)
+      measureSingleRttMs(probeUrl(activeUrl), 4000)
     }
 
     for (i in 1..totalProbes) {
       if (cancelled.get()) break
-      val probeUrl = if (activeUrl.contains('?')) "$activeUrl&t=${System.nanoTime()}" else activeUrl
-      val rtt = measureSingleRttMs(probeUrl, 4000)
-      if (rtt != null) {
-        samples.add(rtt)
-      } else {
-        failures++
-      }
+      val rtt = measureSingleRttMs(probeUrl(activeUrl), 3800)
+      if (rtt != null) samples.add(rtt) else failures++
       onProgress(i.toFloat() / totalProbes.toFloat(), rtt)
       if (i < totalProbes && !cancelled.get()) {
-        runCatching { Thread.sleep(85L) }
+        runCatching { Thread.sleep(80L) }
       }
     }
 
@@ -211,7 +235,6 @@ class SpeedTestEngine {
     val pool = Executors.newFixedThreadPool(mode.streams + 1)
     val doneLatch = CountDownLatch(mode.streams)
 
-    // Loaded latency probe thread
     pool.execute {
       runCatching { Thread.sleep(650L) }
       while (!stopFlag.get() && !cancelled.get()) {
@@ -221,7 +244,6 @@ class SpeedTestEngine {
       }
     }
 
-    // Download stream workers
     for (w in 0 until mode.streams) {
       pool.execute {
         try {
@@ -229,7 +251,8 @@ class SpeedTestEngine {
           var chunkIdx = w.coerceAtMost(1)
           while (!stopFlag.get() && !cancelled.get()) {
             val bytes = chunkLadder[chunkIdx.coerceAtMost(chunkLadder.lastIndex)]
-            val conn = openConnection("$CF_DOWN?bytes=$bytes&r=${System.nanoTime()}", "GET", 6000, 10000)
+            val conn =
+              openConnection("$CF_DOWN?bytes=$bytes&r=${System.nanoTime()}", "GET", 6000, 10000)
             activeConnections.add(conn)
             try {
               if (conn.responseCode in 200..299) {
@@ -256,7 +279,6 @@ class SpeedTestEngine {
       }
     }
 
-    // Sampler loop on caller background thread
     var prevBytes = 0L
     var prevNs = startNs
     while (!cancelled.get()) {
@@ -269,7 +291,9 @@ class SpeedTestEngine {
       val dtSec = ((nowNs - prevNs) / 1_000_000_000.0).coerceAtLeast(0.05)
       val dBytes = (currentBytes - prevBytes).coerceAtLeast(0L)
       val instantMbps = (dBytes * 8.0) / (dtSec * 1_000_000.0)
-      val avgMbps = (currentBytes * 8.0) / (((nowNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.1) * 1_000_000.0)
+      val avgMbps =
+        (currentBytes * 8.0) /
+          (((nowNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.1) * 1_000_000.0)
       val displayMbps = if (samples.size < 2) avgMbps else instantMbps * 0.65 + avgMbps * 0.35
 
       if (currentBytes > 0L) {
@@ -280,7 +304,12 @@ class SpeedTestEngine {
       }
 
       val snapshot = synchronized(samples) { samples.toList() }
-      onProgress((elapsedMs.toFloat() / DOWNLOAD_DURATION_MS).coerceIn(0f, 1f), displayMbps, currentBytes, snapshot)
+      onProgress(
+        (elapsedMs.toFloat() / DOWNLOAD_DURATION_MS).coerceIn(0f, 1f),
+        displayMbps,
+        currentBytes,
+        snapshot,
+      )
 
       prevBytes = currentBytes
       prevNs = nowNs
@@ -302,7 +331,8 @@ class SpeedTestEngine {
         (finalBytes * 8.0) / (finalElapsedSec * 1_000_000.0)
       }
 
-    val loadedAvg = synchronized(loadedPings) { if (loadedPings.isNotEmpty()) loadedPings.average() else 0.0 }
+    val loadedAvg =
+      synchronized(loadedPings) { if (loadedPings.isNotEmpty()) loadedPings.average() else 0.0 }
     return ThroughputResult(finalMbps.coerceAtLeast(0.0), finalBytes, finalSamples, loadedAvg)
   }
 
@@ -381,7 +411,9 @@ class SpeedTestEngine {
       val dtSec = ((nowNs - prevNs) / 1_000_000_000.0).coerceAtLeast(0.05)
       val dBytes = (currentBytes - prevBytes).coerceAtLeast(0L)
       val instantMbps = (dBytes * 8.0) / (dtSec * 1_000_000.0)
-      val avgMbps = (currentBytes * 8.0) / (((nowNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.1) * 1_000_000.0)
+      val avgMbps =
+        (currentBytes * 8.0) /
+          (((nowNs - startNs) / 1_000_000_000.0).coerceAtLeast(0.1) * 1_000_000.0)
       val displayMbps = if (samples.size < 2) avgMbps else instantMbps * 0.65 + avgMbps * 0.35
 
       if (currentBytes > 0L) {
@@ -392,7 +424,12 @@ class SpeedTestEngine {
       }
 
       val snapshot = synchronized(samples) { samples.toList() }
-      onProgress((elapsedMs.toFloat() / UPLOAD_DURATION_MS).coerceIn(0f, 1f), displayMbps, currentBytes, snapshot)
+      onProgress(
+        (elapsedMs.toFloat() / UPLOAD_DURATION_MS).coerceIn(0f, 1f),
+        displayMbps,
+        currentBytes,
+        snapshot,
+      )
 
       prevBytes = currentBytes
       prevNs = nowNs
@@ -414,9 +451,36 @@ class SpeedTestEngine {
         (finalBytes * 8.0) / (finalElapsedSec * 1_000_000.0)
       }
 
-    val loadedAvg = synchronized(loadedPings) { if (loadedPings.isNotEmpty()) loadedPings.average() else 0.0 }
+    val loadedAvg =
+      synchronized(loadedPings) { if (loadedPings.isNotEmpty()) loadedPings.average() else 0.0 }
     return ThroughputResult(finalMbps.coerceAtLeast(0.0), finalBytes, finalSamples, loadedAvg)
   }
+
+  private fun extractIspTokens(isp: String): List<String> {
+    val stopWords =
+      setOf(
+        "pt", "tbk", "inc", "ltd", "llc", "corp", "corporation", "co", "com", "net",
+        "network", "networks", "telecom", "telecommunications", "telekomunikasi",
+        "communications", "indonesia", "persero", "internet", "isp", "services", "group",
+      )
+    return isp
+      .lowercase(Locale.US)
+      .split(Regex("[^a-z0-9]+"))
+      .filter { it.length >= 3 && it !in stopWords }
+      .distinct()
+  }
+
+  private fun isSponsorMatchingIsp(sponsor: String, ispTokens: List<String>): Boolean {
+    if (ispTokens.isEmpty()) return false
+    val norm = sponsor.lowercase(Locale.US)
+    return ispTokens.any { token -> norm.contains(token) }
+  }
+
+  private fun probeUrl(base: String): String =
+    if (base.contains('?')) "$base&t=${System.nanoTime()}" else base
+
+  private fun cleanHost(host: String): String =
+    host.removePrefix("https://").removePrefix("http://").trimEnd('/')
 
   private fun measureSingleRttMs(url: String, timeoutMs: Int): Double? {
     val startNs = System.nanoTime()
@@ -451,7 +515,12 @@ class SpeedTestEngine {
     }
   }
 
-  private fun openConnection(url: String, method: String, connectMs: Int, readMs: Int): HttpURLConnection {
+  private fun openConnection(
+    url: String,
+    method: String,
+    connectMs: Int,
+    readMs: Int,
+  ): HttpURLConnection {
     val conn = URL(url).openConnection() as HttpURLConnection
     conn.requestMethod = method
     conn.connectTimeout = connectMs
@@ -459,16 +528,16 @@ class SpeedTestEngine {
     conn.useCaches = false
     conn.setRequestProperty("Cache-Control", "no-cache, no-store, must-revalidate")
     conn.setRequestProperty("Pragma", "no-cache")
-    conn.setRequestProperty("User-Agent", "NetCLI-Speed/1.0")
+    conn.setRequestProperty("User-Agent", "NetCLI-Speed/2.0")
     conn.instanceFollowRedirects = true
     return conn
   }
 
-  private fun cleanHost(host: String): String =
-    host.removePrefix("https://").removePrefix("http://").trimEnd('/')
-
   companion object {
-    const val EDGE_AUTO_ID = "edge-auto"
+    const val EDGE_ID = "edge-auto"
+    const val EDGE_SPONSOR = "Cloudflare Edge"
+    const val EDGE_NAME = "Otomatis Terdekat"
+    const val EDGE_COUNTRY = "Global Anycast"
     private const val CF_BASE = "https://speed.cloudflare.com"
     private const val CF_META = "$CF_BASE/meta"
     private const val CF_DOWN = "$CF_BASE/__down"
@@ -478,26 +547,5 @@ class SpeedTestEngine {
     private const val DOWNLOAD_DURATION_MS = 6500L
     private const val UPLOAD_DURATION_MS = 6500L
     private const val SAMPLE_INTERVAL_MS = 120L
-
-    val DEFAULT_EDGE_SERVERS: List<SpeedServer> =
-      listOf(
-        SpeedServer(
-          id = EDGE_AUTO_ID,
-          sponsor = "Cloudflare Edge",
-          name = "Otomatis Terdekat",
-          country = "Global Anycast",
-          host = "speed.cloudflare.com",
-          source = ServerSource.EDGE_CDN,
-          isAuto = true,
-        ),
-        SpeedServer(
-          id = "edge-http2",
-          sponsor = "Cloudflare",
-          name = "Speed Edge HTTPS",
-          country = "Anycast CDN",
-          host = "speed.cloudflare.com",
-          source = ServerSource.EDGE_CDN,
-        ),
-      )
   }
 }

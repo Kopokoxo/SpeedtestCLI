@@ -17,7 +17,7 @@ class NetworkMonitor(context: Context) {
   fun currentInfo(): NetworkInfo {
     val active = cm.activeNetwork
     val caps = active?.let { cm.getNetworkCapabilities(it) }
-    return caps.toNetworkInfo()
+    return buildInfo(active, caps)
   }
 
   fun start(onChanged: (NetworkInfo) -> Unit) {
@@ -27,7 +27,7 @@ class NetworkMonitor(context: Context) {
         override fun onAvailable(network: Network) = onChanged(currentInfo())
         override fun onLost(network: Network) = onChanged(currentInfo())
         override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-          onChanged(caps.toNetworkInfo())
+          onChanged(currentInfo())
         }
       }
     callback = cb
@@ -41,31 +41,37 @@ class NetworkMonitor(context: Context) {
     callback = null
   }
 
-  private fun NetworkCapabilities?.toNetworkInfo(): NetworkInfo {
-    if (this == null || !hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+  private fun buildInfo(network: Network?, caps: NetworkCapabilities?): NetworkInfo {
+    if (network == null || caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
       return NetworkInfo(
         isConnected = false,
         transportLabel = "Offline",
         transportType = TransportType.OFFLINE,
+        networkKey = "offline",
       )
     }
 
-    val isVpn = hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    val isVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     val (type, label) =
       when {
-        hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> TransportType.WIFI to "Wi-Fi"
-        hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> TransportType.WIFI to "Wi-Fi"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ->
           TransportType.ETHERNET to "Ethernet"
-        hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> TransportType.CELLULAR to "Seluler"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> TransportType.CELLULAR to "Seluler"
         isVpn -> TransportType.VPN to "VPN"
         else -> TransportType.UNKNOWN to "Jaringan"
       }
 
+    // Track actual active network handle + transport so switching Wi-Fi A -> Wi-Fi B triggers re-detection
+    val handle = network.networkHandle.toString()
+    val fullLabel = if (isVpn && type != TransportType.VPN) "$label · VPN" else label
+
     return NetworkInfo(
       isConnected = true,
-      transportLabel = if (isVpn && type != TransportType.VPN) "$label · VPN" else label,
+      transportLabel = fullLabel,
       transportType = type,
       isVpn = isVpn,
+      networkKey = "$fullLabel:$handle",
     )
   }
 }

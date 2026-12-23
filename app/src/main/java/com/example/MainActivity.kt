@@ -11,21 +11,17 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.text.Editable
 import android.text.TextUtils
-import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -35,10 +31,9 @@ import com.example.data.model.CliFormatter
 import com.example.data.model.CliOutputFormat
 import com.example.data.model.ClientMeta
 import com.example.data.model.ConnectionMode
+import com.example.data.model.MatchedServer
 import com.example.data.model.NetworkInfo
-import com.example.data.model.ServerSource
 import com.example.data.model.SpeedResult
-import com.example.data.model.SpeedServer
 import com.example.data.model.TestPhase
 import com.example.data.network.NetworkMonitor
 import com.example.data.network.SpeedTestEngine
@@ -56,8 +51,8 @@ import com.example.ui.rippleRounded
 import com.example.ui.roundedCard
 import java.util.Locale
 import java.util.concurrent.Executors
-import java.util.concurrent.Semaphore
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
 
@@ -75,13 +70,11 @@ class MainActivity : Activity() {
   private var cliFormat = CliOutputFormat.HUMAN
   private var networkInfo = NetworkInfo()
   private var clientMeta = ClientMeta()
-  private var servers: List<SpeedServer> = SpeedTestEngine.DEFAULT_EDGE_SERVERS
-  private var selectedServer: SpeedServer = SpeedTestEngine.DEFAULT_EDGE_SERVERS.first()
-  private var serversFromOokla = false
-  private var isLoadingServers = false
-  private var isPingingServers = false
-  private var serverQuery = ""
-  private var serverFilter = 0 // 0=All, 1=Ookla, 2=Edge
+  private var matchedServer = MatchedServer()
+  private var lastNetworkKey = ""
+  private var isMatchingServer = false
+  private var refreshRunnable: Runnable? = null
+  private val refreshSeq = AtomicInteger(0)
   private var history: List<SpeedResult> = emptyList()
 
   // Live speedtest state
@@ -103,7 +96,7 @@ class MainActivity : Activity() {
   private var lastResult: SpeedResult? = null
   private val testCancelled = AtomicBoolean(false)
 
-  // Dynamic UI refs for zero-jank live updates
+  // Dynamic UI refs
   private lateinit var contentHost: FrameLayout
   private lateinit var rootLayout: LinearLayout
   private lateinit var topNetBadge: TextView
@@ -112,8 +105,9 @@ class MainActivity : Activity() {
 
   // Test screen live views
   private var gaugeView: SpeedGaugeView? = null
-  private var serverTitleTv: TextView? = null
-  private var serverSubTv: TextView? = null
+  private var edgeTitleTv: TextView? = null
+  private var edgeSubTv: TextView? = null
+  private var edgeBadgeTv: TextView? = null
   private var startBtnTv: TextView? = null
   private var startBtnBox: LinearLayout? = null
   private var modeFlagTv: TextView? = null
@@ -131,9 +125,7 @@ class MainActivity : Activity() {
   private var cliStripBodyTv: TextView? = null
   private var offlineBanner: TextView? = null
 
-  // Servers & History list containers
-  private var serversListBox: LinearLayout? = null
-  private var serversStatusTv: TextView? = null
+  // History list container
   private var historyContentBox: LinearLayout? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -145,22 +137,39 @@ class MainActivity : Activity() {
     historyStore = SpeedHistoryStore(this)
     networkMonitor = NetworkMonitor(this)
     networkInfo = networkMonitor.currentInfo()
+    lastNetworkKey = networkInfo.networkKey
 
     buildShell()
 
-    // Initial background data loads
     networkMonitor.start { info ->
       mainHandler.post {
+        val keyChanged = info.networkKey != lastNetworkKey
         networkInfo = info
+        lastNetworkKey = info.networkKey
         updateTopBadgeAndBanner()
+        if (keyChanged) {
+          if (info.isConnected) {
+            if (!isTestRunning()) {
+              scheduleNetworkRefresh(450L)
+            }
+          } else {
+            cancelScheduledRefresh()
+            isMatchingServer = false
+            clientMeta = ClientMeta(ip = "-", isp = "Offline")
+            matchedServer = MatchedServer(name = "Tidak ada koneksi")
+            refreshTestViews()
+          }
+        }
       }
     }
     loadHistoryAsync()
-    refreshClientMetaAsync()
-    loadServersAsync(autoPing = false)
+    if (networkInfo.isConnected) {
+      refreshNetworkAndServerAsync()
+    }
   }
 
   override fun onDestroy() {
+    cancelScheduledRefresh()
     testCancelled.set(true)
     engine.abortActiveConnections()
     networkMonitor.stop()
@@ -215,13 +224,13 @@ class MainActivity : Activity() {
       LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(palette.background)
-        layoutParams = ViewGroup.LayoutParams(
-          ViewGroup.LayoutParams.MATCH_PARENT,
-          ViewGroup.LayoutParams.MATCH_PARENT,
-        )
+        layoutParams =
+          ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+          )
       }
 
-    // Apply edge-to-edge safe insets cleanly
     val topBar = buildTopBar()
     contentHost = FrameLayout(this)
     val bottomBar = buildBottomNav()
@@ -248,14 +257,15 @@ class MainActivity : Activity() {
     rootLayout.setOnApplyWindowInsetsListener { _, insets ->
       val (top, bottom, left, right) =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-          val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+          val bars =
+            insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
           arrayOf(bars.top, bars.bottom, bars.left, bars.right)
         } else {
           @Suppress("DEPRECATION")
           arrayOf(insets.systemWindowInsetTop, insets.systemWindowInsetBottom, 0, 0)
         }
       topBar.setPadding(dp(16f) + left, top + dp(8f), dp(12f) + right, dp(8f))
-      bottomBar.setPadding(dp(8f) + left, dp(6f), dp(8f) + right, bottom + dp(6f))
+      bottomBar.setPadding(dp(12f) + left, dp(6f), dp(12f) + right, bottom + dp(6f))
       insets
     }
 
@@ -283,15 +293,35 @@ class MainActivity : Activity() {
         }
       addView(iconBadge, LinearLayout.LayoutParams(dp(32f), dp(32f)))
 
-      val title =
-        TextView(this@MainActivity).apply {
-          text = getString(R.string.app_name)
-          setTextColor(palette.onBackground)
-          setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-          typeface = AOSP_SANS_MEDIUM
+      val titleRow =
+        LinearLayout(this@MainActivity).apply {
+          orientation = LinearLayout.HORIZONTAL
+          gravity = Gravity.CENTER_VERTICAL
           setPadding(dp(10f), 0, 0, 0)
+          addView(
+            TextView(this@MainActivity).apply {
+              text = getString(R.string.app_name)
+              setTextColor(palette.onBackground)
+              setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+              typeface = AOSP_SANS_MEDIUM
+            }
+          )
+          addView(
+            TextView(this@MainActivity).apply {
+              text = "v2.0"
+              setTextColor(palette.onPrimaryContainer)
+              setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+              typeface = AOSP_MONO
+              background = roundedCard(this@MainActivity, palette.primaryContainer, 8f)
+              setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
+            },
+            LinearLayout.LayoutParams(
+              ViewGroup.LayoutParams.WRAP_CONTENT,
+              ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { marginStart = dp(8f) },
+          )
         }
-      addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+      addView(titleRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
       topNetBadge =
         TextView(this@MainActivity).apply {
@@ -300,10 +330,13 @@ class MainActivity : Activity() {
           setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
           gravity = Gravity.CENTER
         }
-      addView(topNetBadge, LinearLayout.LayoutParams(
-        ViewGroup.LayoutParams.WRAP_CONTENT,
-        ViewGroup.LayoutParams.WRAP_CONTENT,
-      ))
+      addView(
+        topNetBadge,
+        LinearLayout.LayoutParams(
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+          ViewGroup.LayoutParams.WRAP_CONTENT,
+        ),
+      )
 
       val themeBtn =
         FrameLayout(this@MainActivity).apply {
@@ -339,17 +372,13 @@ class MainActivity : Activity() {
       val items =
         listOf(
           Triple(AppTab.TEST, R.drawable.ic_speed, R.string.nav_test),
-          Triple(AppTab.SERVERS, R.drawable.ic_dns, R.string.nav_servers),
           Triple(AppTab.HISTORY, R.drawable.ic_history, R.string.nav_history),
         )
 
       for ((tab, iconRes, labelRes) in items) {
         val pill =
           FrameLayout(this@MainActivity).apply {
-            val iv =
-              ImageView(this@MainActivity).apply {
-                setImageResource(iconRes)
-              }
+            val iv = ImageView(this@MainActivity).apply { setImageResource(iconRes) }
             addView(iv, FrameLayout.LayoutParams(dp(22f), dp(22f), Gravity.CENTER))
             tag = iv
           }
@@ -368,11 +397,14 @@ class MainActivity : Activity() {
             applyMinTouchTarget(48f)
             setPadding(dp(4f), dp(6f), dp(4f), dp(4f))
             background = rippleRounded(this@MainActivity, Color.TRANSPARENT, palette.ripple, 16f)
-            addView(pill, LinearLayout.LayoutParams(dp(60f), dp(30f)))
-            addView(label, LinearLayout.LayoutParams(
-              ViewGroup.LayoutParams.WRAP_CONTENT,
-              ViewGroup.LayoutParams.WRAP_CONTENT,
-            ))
+            addView(pill, LinearLayout.LayoutParams(dp(64f), dp(30f)))
+            addView(
+              label,
+              LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+              ),
+            )
             setOnClickListener { switchTab(tab) }
           }
         navViews[tab] = Triple(itemBox, pill, pill.tag as ImageView)
@@ -388,8 +420,7 @@ class MainActivity : Activity() {
     for ((tab, triple) in navViews) {
       val active = tab == currentTab
       val (_, pill, icon) = triple
-      pill.background =
-        if (active) roundedCard(this, palette.primaryContainer, 16f) else null
+      pill.background = if (active) roundedCard(this, palette.primaryContainer, 16f) else null
       icon.setColorFilter(if (active) palette.onPrimaryContainer else palette.onSurfaceVariant)
       navLabels[tab]?.setTextColor(if (active) palette.onSurface else palette.onSurfaceVariant)
     }
@@ -405,13 +436,14 @@ class MainActivity : Activity() {
   private fun renderActiveTab() {
     contentHost.removeAllViews()
     gaugeView = null
-    serversListBox = null
+    edgeTitleTv = null
+    edgeSubTv = null
+    edgeBadgeTv = null
     historyContentBox = null
 
     val view =
       when (currentTab) {
         AppTab.TEST -> buildTestScreen()
-        AppTab.SERVERS -> buildServersScreen()
         AppTab.HISTORY -> buildHistoryScreen()
       }
     contentHost.addView(
@@ -426,7 +458,7 @@ class MainActivity : Activity() {
   // -------------------- TEST SCREEN --------------------
 
   private fun buildTestScreen(): View {
-    val scroll = ScrollView(this).apply { isFillViewport = false }
+    val scroll = ScrollView(this)
     val col =
       LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -447,21 +479,27 @@ class MainActivity : Activity() {
       }
     col.addView(offlineBanner, matchWrap(bottomMargin = 10f))
 
-    // Server selector card (AOSP Settings preference card style)
-    val serverCard =
+    // Compact Auto-Matched ISP Server Card (tap to re-detect)
+    val infoCard =
       LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-        background = rippleRounded(this@MainActivity, palette.surface, palette.ripple, 20f, palette.outline, 1f)
-        setOnClickListener { switchTab(AppTab.SERVERS) }
+        setPadding(dp(14f), dp(12f), dp(12f), dp(12f))
+        background =
+          rippleRounded(this@MainActivity, palette.surface, palette.ripple, 20f, palette.outline, 1f)
+        contentDescription = "Server otomatis sesuai ISP dan jaringan. Ketuk untuk deteksi ulang."
+        setOnClickListener {
+          if (!isTestRunning() && networkInfo.isConnected) {
+            refreshNetworkAndServerAsync()
+          }
+        }
 
         val iconBox =
           FrameLayout(this@MainActivity).apply {
             background = roundedCard(this@MainActivity, palette.primaryContainer, 12f)
             val iv =
               ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_dns)
+                setImageResource(R.drawable.ic_speed)
                 setColorFilter(palette.primary)
               }
             addView(iv, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
@@ -472,37 +510,44 @@ class MainActivity : Activity() {
           LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12f), 0, dp(8f), 0)
-            serverTitleTv =
+            edgeTitleTv =
               TextView(this@MainActivity).apply {
                 setTextColor(palette.onSurface)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 typeface = AOSP_SANS_MEDIUM
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
               }
-            serverSubTv =
+            edgeSubTv =
               TextView(this@MainActivity).apply {
                 setTextColor(palette.onSurfaceVariant)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 typeface = AOSP_MONO
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, dp(2f), 0, 0)
               }
-            addView(serverTitleTv)
-            addView(serverSubTv)
+            addView(edgeTitleTv)
+            addView(edgeSubTv)
           }
         addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
-        val chevron =
+        edgeBadgeTv =
           TextView(this@MainActivity).apply {
-            text = "›"
-            setTextColor(palette.onSurfaceVariant)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            typeface = AOSP_SANS_MEDIUM
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            maxLines = 1
           }
-        addView(chevron)
+        addView(
+          edgeBadgeTv,
+          LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+          ),
+        )
       }
-    col.addView(serverCard, matchWrap(bottomMargin = 6f))
+    col.addView(infoCard, matchWrap(bottomMargin = 6f))
 
     // Center AOSP Canvas Gauge
     gaugeView = SpeedGaugeView(this).apply { setPalette(palette) }
@@ -571,35 +616,29 @@ class MainActivity : Activity() {
         addView(startBtnTv)
         setOnClickListener { startOrStopTest() }
       }
-    actionRow.addView(
-      startBtnBox,
-      LinearLayout.LayoutParams(0, dp(52f), 1f),
-    )
+    actionRow.addView(startBtnBox, LinearLayout.LayoutParams(0, dp(52f), 1f))
     col.addView(actionRow, matchWrap(bottomMargin = 12f))
 
-    // Download & Upload cards with live sparklines
-    val dlUlRow =
-      LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-      }
+    // Download & Upload cards with sparklines
+    val dlUlRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
 
-    val (dlCard, dlV, dlB, dlS) = buildThroughputCard("↓ UNDUH", palette.primary)
-    dlValueTv = dlV
-    dlBytesTv = dlB
-    dlSpark = dlS
+    val dlRefs = buildThroughputCard("↓ UNDUH", palette.primary)
+    dlValueTv = dlRefs.valueTv
+    dlBytesTv = dlRefs.bytesTv
+    dlSpark = dlRefs.spark
     dlUlRow.addView(
-      dlCard,
+      dlRefs.card,
       LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
         marginEnd = dp(6f)
       },
     )
 
-    val (ulCard, ulV, ulB, ulS) = buildThroughputCard("↑ UNGGAH", palette.secondary)
-    ulValueTv = ulV
-    ulBytesTv = ulB
-    ulSpark = ulS
+    val ulRefs = buildThroughputCard("↑ UNGGAH", palette.secondary)
+    ulValueTv = ulRefs.valueTv
+    ulBytesTv = ulRefs.bytesTv
+    ulSpark = ulRefs.spark
     dlUlRow.addView(
-      ulCard,
+      ulRefs.card,
       LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
         marginStart = dp(6f)
       },
@@ -619,13 +658,16 @@ class MainActivity : Activity() {
     metricLoadedTv = addMetricCell(metricsRow, "Beban", "ms")
     col.addView(metricsRow, matchWrap(bottomMargin = 12f))
 
-    // Live CLI strip (tappable for Human/JSON/CSV dialog)
+    // Live CLI strip
     val cliCard =
       LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-        background = rippleRounded(this@MainActivity, palette.surface, palette.ripple, 18f, palette.outline, 1f)
-        setOnClickListener { showCliDialog(getString(R.string.label_cli_console), lastResult, cliLogs, null) }
+        background =
+          rippleRounded(this@MainActivity, palette.surface, palette.ripple, 18f, palette.outline, 1f)
+        setOnClickListener {
+          showCliDialog(getString(R.string.label_cli_console), lastResult, cliLogs, null)
+        }
 
         val head =
           LinearLayout(this@MainActivity).apply {
@@ -664,14 +706,15 @@ class MainActivity : Activity() {
       }
     col.addView(cliCard, matchWrap(bottomMargin = 8f))
 
-    val note =
+    col.addView(
       TextView(this).apply {
-        text = "AOSP Native Engine · tanpa dependensi berat (< 1 MB)"
+        text = "NetCLI Speed v2.0 · Auto ISP Server"
         setTextColor(palette.onSurfaceVariant)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
         gravity = Gravity.CENTER
-      }
-    col.addView(note, matchWrap())
+      },
+      matchWrap(),
+    )
 
     scroll.addView(col)
     refreshTestViews()
@@ -790,13 +833,34 @@ class MainActivity : Activity() {
     val g = gaugeView ?: return
     val running = isTestRunning()
 
-    serverTitleTv?.text =
-      if (selectedServer.pingMs != null) {
-        "${selectedServer.displayLabel} · ${CliFormatter.formatMs(selectedServer.pingMs!!)} ms"
-      } else {
-        selectedServer.displayLabel
+    edgeTitleTv?.text =
+      when {
+        !networkInfo.isConnected -> "Tidak ada koneksi"
+        isMatchingServer -> "Mencari server ISP…"
+        else -> {
+          val distPart = matchedServer.distanceKm?.let { " · $it km" } ?: ""
+          val pingPart = matchedServer.pingMs?.let { " · ${CliFormatter.formatMs(it)} ms" } ?: ""
+          "${matchedServer.displayLabel}$distPart$pingPart"
+        }
       }
-    serverSubTv?.text = "${clientMeta.isp} · ${clientMeta.ip}"
+    edgeSubTv?.text = "${clientMeta.isp} · ${clientMeta.ip} · ${networkInfo.transportLabel}"
+
+    edgeBadgeTv?.let { badge ->
+      val (label, bg, fg) =
+        when {
+          !networkInfo.isConnected -> Triple("Offline", palette.errorContainer, palette.error)
+          isMatchingServer -> Triple("Mencari…", palette.surfaceVariant, palette.onSurfaceVariant)
+          matchedServer.isIspMatch ->
+            Triple(matchedServer.matchBadge, palette.secondaryContainer, palette.secondary)
+          matchedServer.isOoklaNode ->
+            Triple(matchedServer.matchBadge, palette.primaryContainer, palette.primary)
+          else ->
+            Triple(matchedServer.matchBadge, palette.surfaceVariant, palette.onSurfaceVariant)
+        }
+      badge.text = label
+      badge.background = roundedCard(this, bg, 10f)
+      badge.setTextColor(fg)
+    }
 
     modeFlagTv?.text = "$ ${connectionMode.cliFlag}"
     modeSubTv?.text = "${connectionMode.streams} stream"
@@ -837,7 +901,7 @@ class MainActivity : Activity() {
 
     cliStripBodyTv?.text =
       if (cliLogs.isNotEmpty()) cliLogs.takeLast(4).joinToString("\n")
-      else "$ speedtest ${connectionMode.cliFlag} --server=${selectedServer.id}\n> Menunggu perintah pengujian..."
+      else "$ speedtest ${connectionMode.cliFlag}\n> Menunggu perintah pengujian..."
   }
 
   private fun updateTopBadgeAndBanner() {
@@ -848,275 +912,8 @@ class MainActivity : Activity() {
         if (networkInfo.isConnected) palette.secondaryContainer else palette.errorContainer,
         14f,
       )
-    topNetBadge.setTextColor(
-      if (networkInfo.isConnected) palette.secondary else palette.error
-    )
+    topNetBadge.setTextColor(if (networkInfo.isConnected) palette.secondary else palette.error)
     offlineBanner?.visibility = if (networkInfo.isConnected) View.GONE else View.VISIBLE
-  }
-
-  // -------------------- SERVERS SCREEN --------------------
-
-  private fun buildServersScreen(): View {
-    val col =
-      LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(16f), dp(4f), dp(16f), 0)
-      }
-
-    // Header
-    val header =
-      LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        val tCol =
-          LinearLayout(this@MainActivity).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(
-              TextView(this@MainActivity).apply {
-                text = getString(R.string.servers_title)
-                setTextColor(palette.onSurface)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                typeface = AOSP_SANS_MEDIUM
-              }
-            )
-            addView(
-              TextView(this@MainActivity).apply {
-                text = getString(R.string.servers_subtitle)
-                setTextColor(palette.onSurfaceVariant)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                typeface = AOSP_MONO
-              }
-            )
-          }
-        addView(tCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-        val refreshBtn =
-          FrameLayout(this@MainActivity).apply {
-            applyMinTouchTarget(48f)
-            background = rippleRounded(this@MainActivity, Color.TRANSPARENT, palette.ripple, 24f)
-            val iv =
-              ImageView(this@MainActivity).apply {
-                setImageResource(R.drawable.ic_refresh)
-                setColorFilter(palette.primary)
-              }
-            addView(iv, FrameLayout.LayoutParams(dp(22f), dp(22f), Gravity.CENTER))
-            setOnClickListener { loadServersAsync(autoPing = true) }
-          }
-        addView(refreshBtn, LinearLayout.LayoutParams(dp(48f), dp(48f)))
-      }
-    col.addView(header, matchWrap(bottomMargin = 10f))
-
-    // Search input
-    val search =
-      EditText(this).apply {
-        hint = getString(R.string.servers_search_hint)
-        setText(serverQuery)
-        setTextColor(palette.onSurface)
-        setHintTextColor(palette.onSurfaceVariant)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-        isSingleLine = true
-        background = roundedCard(this@MainActivity, palette.surface, 14f, palette.outline, 1f)
-        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-        addTextChangedListener(
-          object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
-            override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-              serverQuery = s?.toString().orEmpty()
-              refreshServersList()
-            }
-          }
-        )
-      }
-    col.addView(search, matchWrap(bottomMargin = 10f))
-
-    // Filter chips + Ping all
-    val filterRow =
-      LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-      }
-    val filters = listOf("Semua", "Ookla", "Edge")
-    filters.forEachIndexed { idx, label ->
-      val chip =
-        TextView(this).apply {
-          text = label
-          setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-          typeface = AOSP_SANS_MEDIUM
-          gravity = Gravity.CENTER
-          setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
-          applyMinTouchTarget(48f)
-          val active = serverFilter == idx
-          background =
-            rippleRounded(
-              this@MainActivity,
-              if (active) palette.primaryContainer else palette.surfaceVariant,
-              palette.ripple,
-              14f,
-            )
-          setTextColor(if (active) palette.onPrimaryContainer else palette.onSurfaceVariant)
-          setOnClickListener {
-            serverFilter = idx
-            renderActiveTab()
-          }
-        }
-      filterRow.addView(
-        chip,
-        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)).apply {
-          marginEnd = dp(6f)
-        },
-      )
-    }
-
-    filterRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-
-    val pingAllBtn =
-      TextView(this).apply {
-        text = getString(R.string.action_ping_all)
-        setTextColor(palette.primary)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        typeface = AOSP_SANS_MEDIUM
-        gravity = Gravity.CENTER
-        setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
-        background = rippleRounded(this@MainActivity, Color.TRANSPARENT, palette.ripple, 14f, palette.outline, 1f)
-        setOnClickListener { pingAllServersAsync() }
-      }
-    filterRow.addView(pingAllBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40f)))
-    col.addView(filterRow, matchWrap(bottomMargin = 8f))
-
-    serversStatusTv =
-      TextView(this).apply {
-        setTextColor(palette.tertiary)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-      }
-    col.addView(serversStatusTv, matchWrap(bottomMargin = 6f))
-
-    val scroll = ScrollView(this)
-    serversListBox =
-      LinearLayout(this).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(0, 0, 0, dp(16f))
-      }
-    scroll.addView(serversListBox)
-    col.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-
-    refreshServersList()
-    return col
-  }
-
-  private fun refreshServersList() {
-    val box = serversListBox ?: return
-    box.removeAllViews()
-
-    serversStatusTv?.text =
-      when {
-        isLoadingServers -> getString(R.string.servers_loading)
-        isPingingServers -> "Menguji latensi server..."
-        !serversFromOokla -> getString(R.string.servers_error_fallback)
-        else -> "${servers.size} server ditemukan"
-      }
-    serversStatusTv?.visibility = View.VISIBLE
-
-    val q = serverQuery.trim().lowercase()
-    val filtered =
-      servers.filter { s ->
-        val mFilter =
-          when (serverFilter) {
-            1 -> s.source == ServerSource.OOKLA_LIST
-            2 -> s.source == ServerSource.EDGE_CDN
-            else -> true
-          }
-        val mQuery =
-          q.isEmpty() ||
-            s.sponsor.lowercase().contains(q) ||
-            s.name.lowercase().contains(q) ||
-            s.country.lowercase().contains(q) ||
-            s.id.lowercase().contains(q)
-        mFilter && mQuery
-      }
-
-    for (server in filtered) {
-      val selected = server.id == selectedServer.id
-      val row =
-        LinearLayout(this).apply {
-          orientation = LinearLayout.HORIZONTAL
-          gravity = Gravity.CENTER_VERTICAL
-          setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-          background =
-            rippleRounded(
-              this@MainActivity,
-              if (selected) palette.primaryContainer else palette.surface,
-              palette.ripple,
-              16f,
-              if (selected) palette.primary else palette.outline,
-              if (selected) 1.5f else 1f,
-            )
-          setOnClickListener {
-            selectedServer = server
-            switchTab(AppTab.TEST)
-          }
-
-          val textCol =
-            LinearLayout(this@MainActivity).apply {
-              orientation = LinearLayout.VERTICAL
-              addView(
-                TextView(this@MainActivity).apply {
-                  text = if (selected) "✓ ${server.sponsor}" else server.sponsor
-                  setTextColor(if (selected) palette.onPrimaryContainer else palette.onSurface)
-                  setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
-                  typeface = AOSP_SANS_MEDIUM
-                  maxLines = 1
-                  ellipsize = TextUtils.TruncateAt.END
-                }
-              )
-              addView(
-                TextView(this@MainActivity).apply {
-                  text = "${server.name} · ${server.subtitleLabel}"
-                  setTextColor(if (selected) palette.onPrimaryContainer else palette.onSurfaceVariant)
-                  setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                  maxLines = 1
-                  ellipsize = TextUtils.TruncateAt.END
-                  setPadding(0, dp(2f), 0, 0)
-                }
-              )
-            }
-          addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-
-          if (server.isPinging) {
-            addView(ProgressBar(this@MainActivity), LinearLayout.LayoutParams(dp(18f), dp(18f)))
-          } else {
-            val pingTv =
-              TextView(this@MainActivity).apply {
-                text =
-                  if (server.pingMs != null) "${CliFormatter.formatMs(server.pingMs)} ms"
-                  else "-- ms"
-                typeface = AOSP_MONO
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setTextColor(
-                  when {
-                    server.pingMs == null -> palette.onSurfaceVariant
-                    server.pingMs < 40.0 -> palette.secondary
-                    server.pingMs < 100.0 -> palette.tertiary
-                    else -> palette.error
-                  }
-                )
-              }
-            addView(pingTv)
-          }
-        }
-      box.addView(row, matchWrap(bottomMargin = 8f))
-    }
-
-    if (filtered.isEmpty()) {
-      box.addView(
-        TextView(this).apply {
-          text = getString(R.string.servers_empty)
-          setTextColor(palette.onSurfaceVariant)
-          gravity = Gravity.CENTER
-          setPadding(0, dp(28f), 0, dp(28f))
-        }
-      )
-    }
   }
 
   // -------------------- HISTORY SCREEN --------------------
@@ -1197,7 +994,8 @@ class MainActivity : Activity() {
     if (history.isEmpty()) {
       box.addView(
         TextView(this).apply {
-          text = "${getString(R.string.history_empty_title)}\n\n${getString(R.string.history_empty_desc)}"
+          text =
+            "${getString(R.string.history_empty_title)}\n\n${getString(R.string.history_empty_desc)}"
           setTextColor(palette.onSurfaceVariant)
           setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
           gravity = Gravity.CENTER
@@ -1209,7 +1007,8 @@ class MainActivity : Activity() {
 
     val avgDown = history.map { it.downloadMbps }.average()
     val maxDown = history.maxOf { it.downloadMbps }
-    val avgPing = history.map { it.pingMs }.filter { it > 0.0 }.average().takeIf { !it.isNaN() } ?: 0.0
+    val avgPing =
+      history.map { it.pingMs }.filter { it > 0.0 }.average().takeIf { !it.isNaN() } ?: 0.0
 
     val summaryRow =
       LinearLayout(this).apply {
@@ -1230,7 +1029,14 @@ class MainActivity : Activity() {
           orientation = LinearLayout.VERTICAL
           setPadding(dp(14f), dp(12f), dp(8f), dp(12f))
           background =
-            rippleRounded(this@MainActivity, palette.surface, palette.ripple, 16f, palette.outline, 1f)
+            rippleRounded(
+              this@MainActivity,
+              palette.surface,
+              palette.ripple,
+              16f,
+              palette.outline,
+              1f,
+            )
           setOnClickListener {
             showCliDialog(
               getString(R.string.history_detail_title),
@@ -1246,7 +1052,8 @@ class MainActivity : Activity() {
               gravity = Gravity.CENTER_VERTICAL
               addView(
                 TextView(this@MainActivity).apply {
-                  text = "${CliFormatter.formatTimestampShort(item.timestampMs)} · ${item.transport}"
+                  text =
+                    "${CliFormatter.formatTimestampShort(item.timestampMs)} · ${item.transport}"
                   setTextColor(palette.onSurfaceVariant)
                   setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                   typeface = AOSP_MONO
@@ -1303,7 +1110,7 @@ class MainActivity : Activity() {
 
           addView(
             TextView(this@MainActivity).apply {
-              text = "${item.serverSponsor} · ${item.isp}"
+              text = "${item.isp} · ${item.serverSponsor} · ${item.connectionMode}"
               setTextColor(palette.onSurfaceVariant)
               setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
               maxLines = 1
@@ -1440,7 +1247,6 @@ class MainActivity : Activity() {
     }
 
     testCancelled.set(false)
-    val snapServer = selectedServer
     val snapMode = connectionMode
     val snapNet = networkInfo
 
@@ -1461,7 +1267,7 @@ class MainActivity : Activity() {
     lastResult = null
     cliLogs =
       listOf(
-        "$ speedtest ${snapMode.cliFlag} --server=${snapServer.id} --format=${cliFormat.flagValue}",
+        "$ speedtest ${snapMode.cliFlag} --format=${cliFormat.flagValue}",
         "> Mendeteksi IP publik & ISP...",
       )
     refreshTestViews()
@@ -1472,7 +1278,19 @@ class MainActivity : Activity() {
         if (testCancelled.get()) return@execute
         postUi {
           clientMeta = meta
+          isMatchingServer = true
           appendLog("  ISP: ${meta.isp} (${meta.ip}) [${snapNet.transportLabel}]")
+          appendLog("> Mencocokkan server sesuai ISP & jaringan...")
+          refreshTestViews()
+        }
+
+        val matched = engine.resolveBestServerForIsp(meta)
+        if (testCancelled.get()) return@execute
+        postUi {
+          matchedServer = matched
+          isMatchingServer = false
+          val distInfo = matched.distanceKm?.let { " · $it km" } ?: ""
+          appendLog("  Server: ${matched.displayLabel}$distInfo [${matched.matchBadge}]")
           appendLog("> Menguji latency, jitter & packet loss...")
           phase = TestPhase.PING
           phaseProgress = 0f
@@ -1480,7 +1298,7 @@ class MainActivity : Activity() {
         }
 
         val pingStats =
-          engine.measurePingStats(snapServer, testCancelled) { prog, latest ->
+          engine.measurePingStats(matched, testCancelled) { prog, latest ->
             postUi {
               if (!testCancelled.get()) {
                 phaseProgress = prog
@@ -1496,7 +1314,7 @@ class MainActivity : Activity() {
           jitterMs = pingStats.jitterMs
           packetLossPct = pingStats.packetLossPct
           if (pingStats.usedFallbackEdge) {
-            appendLog("  Info: Dialihkan ke Edge CDN karena target membatasi HTTP ping.")
+            appendLog("  Info: Ping langsung dialihkan ke Edge CDN.")
           }
           appendLog(
             "  Ping: ${CliFormatter.formatMs(pingStats.avgMs)} ms | Jitter: ${CliFormatter.formatMs(pingStats.jitterMs)} ms | Loss: ${String.format(Locale.US, "%.1f", pingStats.packetLossPct)}%"
@@ -1567,10 +1385,10 @@ class MainActivity : Activity() {
             loadedUploadPingMs = ul.loadedPingMs,
             downloadedBytes = dl.totalBytes,
             uploadedBytes = ul.totalBytes,
-            serverId = snapServer.id,
-            serverName = snapServer.name,
-            serverSponsor = snapServer.sponsor,
-            serverCountry = snapServer.country,
+            serverId = matched.id,
+            serverName = matched.name,
+            serverSponsor = matched.sponsor,
+            serverCountry = matched.country,
             isp = meta.isp,
             externalIp = meta.ip,
             transport = snapNet.transportLabel,
@@ -1600,6 +1418,7 @@ class MainActivity : Activity() {
       } catch (e: Exception) {
         if (testCancelled.get()) return@execute
         postUi {
+          isMatchingServer = false
           phase = TestPhase.ERROR
           currentSpeedMbps = 0.0
           appendLog("!! Error: ${e.localizedMessage ?: "Koneksi terputus"}")
@@ -1609,70 +1428,41 @@ class MainActivity : Activity() {
     }
   }
 
-  private fun refreshClientMetaAsync() {
+  private fun cancelScheduledRefresh() {
+    refreshRunnable?.let { mainHandler.removeCallbacks(it) }
+    refreshRunnable = null
+  }
+
+  private fun scheduleNetworkRefresh(delayMs: Long) {
+    cancelScheduledRefresh()
+    val r = Runnable {
+      if (!isTestRunning() && networkInfo.isConnected) {
+        refreshNetworkAndServerAsync()
+      }
+    }
+    refreshRunnable = r
+    mainHandler.postDelayed(r, delayMs)
+  }
+
+  private fun refreshNetworkAndServerAsync() {
+    val seq = refreshSeq.incrementAndGet()
+    isMatchingServer = true
+    refreshTestViews()
     ioPool.execute {
       val meta = engine.fetchClientMeta()
+      if (refreshSeq.get() != seq) return@execute
       postUi {
+        if (refreshSeq.get() != seq) return@postUi
         clientMeta = meta
         refreshTestViews()
       }
-    }
-  }
-
-  private fun loadServersAsync(autoPing: Boolean) {
-    if (isLoadingServers) return
-    isLoadingServers = true
-    refreshServersList()
-    ioPool.execute {
-      val (fetched, fromOokla) = engine.fetchServers()
+      val matched = engine.resolveBestServerForIsp(meta)
+      if (refreshSeq.get() != seq) return@execute
       postUi {
-        servers = fetched
-        serversFromOokla = fromOokla
-        selectedServer = fetched.firstOrNull { it.id == selectedServer.id } ?: fetched.first()
-        isLoadingServers = false
-        refreshServersList()
+        if (refreshSeq.get() != seq) return@postUi
+        matchedServer = matched
+        isMatchingServer = false
         refreshTestViews()
-        if (autoPing) pingAllServersAsync()
-      }
-    }
-  }
-
-  private fun pingAllServersAsync() {
-    if (isPingingServers || servers.isEmpty()) return
-    isPingingServers = true
-    servers = servers.map { it.copy(isPinging = true) }
-    refreshServersList()
-
-    val snap = servers.toList()
-    val sem = Semaphore(4)
-    val remaining = java.util.concurrent.atomic.AtomicInteger(snap.size)
-    for (srv in snap) {
-      ioPool.execute {
-        sem.acquire()
-        val rtt =
-          try {
-            engine.probeSinglePing(srv)
-          } finally {
-            sem.release()
-          }
-        postUi {
-          servers =
-            servers.map { if (it.id == srv.id) it.copy(pingMs = rtt, isPinging = false) else it }
-          if (selectedServer.id == srv.id) {
-            selectedServer = selectedServer.copy(pingMs = rtt, isPinging = false)
-          }
-          if (remaining.decrementAndGet() <= 0) {
-            isPingingServers = false
-            servers =
-              servers.sortedWith(
-                compareBy<SpeedServer> { !it.isAuto }
-                  .thenBy { it.pingMs == null }
-                  .thenBy { it.pingMs ?: Double.MAX_VALUE }
-              )
-          }
-          refreshServersList()
-          refreshTestViews()
-        }
       }
     }
   }
@@ -1720,7 +1510,5 @@ class MainActivity : Activity() {
     LinearLayout.LayoutParams(
       ViewGroup.LayoutParams.MATCH_PARENT,
       ViewGroup.LayoutParams.WRAP_CONTENT,
-    ).apply {
-      this.bottomMargin = dp(bottomMargin)
-    }
+    ).apply { this.bottomMargin = dp(bottomMargin) }
 }

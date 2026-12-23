@@ -7,7 +7,6 @@ import java.util.TimeZone
 
 enum class AppTab {
   TEST,
-  SERVERS,
   HISTORY,
 }
 
@@ -33,41 +32,6 @@ enum class CliOutputFormat(val flagValue: String) {
   CSV("csv"),
 }
 
-enum class ServerSource {
-  EDGE_CDN,
-  OOKLA_LIST,
-}
-
-data class SpeedServer(
-  val id: String,
-  val sponsor: String,
-  val name: String,
-  val country: String,
-  val host: String,
-  val distanceKm: Int? = null,
-  val source: ServerSource = ServerSource.EDGE_CDN,
-  val pingMs: Double? = null,
-  val isPinging: Boolean = false,
-  val isAuto: Boolean = false,
-) {
-  val displayLabel: String
-    get() = if (isAuto) "$sponsor · $name" else "$sponsor - $name"
-
-  val subtitleLabel: String
-    get() = buildString {
-      append(country)
-      if (distanceKm != null && distanceKm > 0) {
-        append(" · ")
-        append(distanceKm)
-        append(" km")
-      }
-      if (source == ServerSource.OOKLA_LIST) {
-        append(" · ID #")
-        append(id)
-      }
-    }
-}
-
 enum class TransportType {
   WIFI,
   CELLULAR,
@@ -82,6 +46,7 @@ data class NetworkInfo(
   val transportLabel: String = "Jaringan",
   val transportType: TransportType = TransportType.UNKNOWN,
   val isVpn: Boolean = false,
+  val networkKey: String = "",
 )
 
 data class ClientMeta(
@@ -91,6 +56,32 @@ data class ClientMeta(
   val country: String = "-",
   val colo: String = "-",
 )
+
+data class MatchedServer(
+  val id: String = "edge-auto",
+  val sponsor: String = "Cloudflare Edge",
+  val name: String = "Otomatis Terdekat",
+  val country: String = "Global Anycast",
+  val host: String = "speed.cloudflare.com",
+  val distanceKm: Int? = null,
+  val isIspMatch: Boolean = false,
+  val isOoklaNode: Boolean = false,
+  val pingMs: Double? = null,
+) {
+  val displayLabel: String
+    get() =
+      if (isOoklaNode) "$sponsor · $name"
+      else if (name.isNotBlank() && name != "-") "$sponsor · $name"
+      else "$sponsor · Otomatis"
+
+  val matchBadge: String
+    get() =
+      when {
+        isIspMatch -> "Sesuai ISP"
+        isOoklaNode -> "Terdekat"
+        else -> "Auto Edge"
+      }
+}
 
 data class SpeedResult(
   val id: Long = 0L,
@@ -152,7 +143,7 @@ object CliFormatter {
     val downMBs = result.downloadMbps / 8.0
     val upMBs = result.uploadMbps / 8.0
     return buildString {
-      appendLine("   NetCLI Speedtest (Ookla-CLI Style)")
+      appendLine("   NetCLI Speed v2.0 (Ookla-CLI Style)")
       appendLine()
       appendLine("      Server: ${result.serverSponsor} - ${result.serverName} (id: ${result.serverId})")
       appendLine("         ISP: ${result.isp}")
@@ -184,6 +175,7 @@ object CliFormatter {
     return buildString {
       appendLine("{")
       appendLine("  \"type\": \"result\",")
+      appendLine("  \"version\": \"2.0\",")
       appendLine("  \"timestamp\": \"${formatIsoUtc(result.timestampMs)}\",")
       appendLine("  \"ping\": {")
       appendLine("    \"jitter\": ${String.format(Locale.US, "%.2f", result.jitterMs)},")
